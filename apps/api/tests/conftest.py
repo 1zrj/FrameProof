@@ -1,0 +1,38 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+from frameproof_api.db import dispose_db, get_engine
+from frameproof_api.main import create_app
+
+
+@pytest_asyncio.fixture(scope="session", autouse=True)
+async def _cleanup_engine() -> AsyncIterator[None]:
+    yield
+    await dispose_db()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _clean_database() -> AsyncIterator[None]:
+    engine = get_engine()
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE TABLE sessions, users CASCADE"))
+    yield
+
+
+@pytest_asyncio.fixture
+async def client() -> AsyncIterator[AsyncClient]:
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+
+
+@pytest.fixture
+def strong_password() -> str:
+    return "FrameProof!2026"

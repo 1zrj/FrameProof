@@ -14,10 +14,25 @@ Upload a video or paste a link, choose an analysis mode (General, Learning, Revi
 ## Build Progress
 
 - [x] **Step 0**: Project initialization & PostgreSQL 17 + `pgvector` schema ([`db/schema.sql`](./db/schema.sql))
-- [ ] **Step 1**: Docker Compose (`pgvector/pgvector:pg17`) + FastAPI skeleton + Auth
+- [x] **Step 1**: Docker Compose (`pgvector/pgvector:pg17`) + FastAPI skeleton + Alembic migration + Argon2id Auth & `pytest`
 - [ ] **Step 2**: Video upload + FFmpeg/ASR/dHash/RapidOCR `VideoContext` pipeline
 - [ ] **Step 3**: Single-pass Video Agent + deterministic `EvidenceVerifier` + SSE
 - [ ] **Step 4**: Next.js workbench + clickable timestamp video player
 - [ ] **Step 5**: 2-round `Planner -> Executor -> Critic` + 4 modes + `pgvector` hybrid retrieval + follow-up Q&A
 - [ ] **Step 6**: Resumable chunked upload + `yt-dlp` import + E2E tests
+
+## Quickstart (Step 1)
+
+```bash
+cp .env.example .env
+docker compose up -d --wait
+
+cd apps/api
+uv sync
+uv run alembic upgrade head
+uv run pytest -v
+uv run uvicorn frameproof_api.main:app --reload
+```
+
+Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`
 
