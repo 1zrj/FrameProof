@@ -10,8 +10,9 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from frameproof_api.config import get_settings
 from frameproof_api.db import Base
-from frameproof_api.models import auth as _auth_models  # noqa: F401  # register tables
-from frameproof_api.models import media as _media_models  # noqa: F401  # register tables
+from frameproof_api.models import analysis as _analysis_models  # noqa: F401
+from frameproof_api.models import auth as _auth_models  # noqa: F401
+from frameproof_api.models import media as _media_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

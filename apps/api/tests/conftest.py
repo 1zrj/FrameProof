@@ -25,12 +25,15 @@ async def _clean_database(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[None]:
     monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("WORKER_ENABLED", "false")
     get_settings.cache_clear()
 
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.execute(
-            text("TRUNCATE TABLE video_segments, media_files, sessions, users CASCADE")
+            text(
+                "TRUNCATE TABLE analysis_jobs, video_segments, media_files, sessions, users CASCADE"
+            )
         )
     yield
     get_settings.cache_clear()

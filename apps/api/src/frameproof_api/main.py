@@ -10,15 +10,26 @@ from fastapi.responses import JSONResponse
 from frameproof_api.config import get_settings
 from frameproof_api.db import dispose_db
 from frameproof_api.errors import AppError
+from frameproof_api.routers import analysis as analysis_router
 from frameproof_api.routers import auth as auth_router
 from frameproof_api.routers import health as health_router
 from frameproof_api.routers import media as media_router
+from frameproof_api.services.jobs import AnalysisWorker
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    yield
-    await dispose_db()
+    settings = get_settings()
+    worker: AnalysisWorker | None = None
+    if settings.worker_enabled:
+        worker = AnalysisWorker(settings=settings)
+        worker.start()
+    try:
+        yield
+    finally:
+        if worker is not None:
+            await worker.stop()
+        await dispose_db()
 
 
 def create_app() -> FastAPI:
@@ -47,6 +58,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router.router)
     app.include_router(auth_router.router)
     app.include_router(media_router.router)
+    app.include_router(analysis_router.router)
     return app
 
 
