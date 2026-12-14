@@ -377,7 +377,11 @@ export function Workbench() {
             <div>
               <h1 className="text-lg font-semibold text-text">视频工作台</h1>
               <p className="text-xs text-text-muted">
-                点击任意视频打开 Video Agent，每条结论绑定可核验的 `[mm:ss]` 时间戳证据
+                点击任意视频打开 Video Agent，每条结论绑定可核验的{" "}
+                <code className="rounded bg-surface-2 px-1 py-0.5 font-mono text-accent-secondary">
+                  [mm:ss]
+                </code>{" "}
+                时间戳证据
               </p>
             </div>
 
