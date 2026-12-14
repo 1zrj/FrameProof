@@ -12,6 +12,7 @@ from frameproof_api.db import dispose_db
 from frameproof_api.errors import AppError
 from frameproof_api.routers import auth as auth_router
 from frameproof_api.routers import health as health_router
+from frameproof_api.routers import media as media_router
 
 
 @asynccontextmanager
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health_router.router)
     app.include_router(auth_router.router)
+    app.include_router(media_router.router)
     return app
 
 

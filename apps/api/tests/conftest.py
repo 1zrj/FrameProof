@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
+from frameproof_api.config import get_settings
 from frameproof_api.db import dispose_db, get_engine
 from frameproof_api.main import create_app
 
@@ -18,11 +20,20 @@ async def _cleanup_engine() -> AsyncIterator[None]:
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _clean_database() -> AsyncIterator[None]:
+async def _clean_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[None]:
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "storage"))
+    get_settings.cache_clear()
+
     engine = get_engine()
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE TABLE sessions, users CASCADE"))
+        await conn.execute(
+            text("TRUNCATE TABLE video_segments, media_files, sessions, users CASCADE")
+        )
     yield
+    get_settings.cache_clear()
 
 
 @pytest_asyncio.fixture

@@ -28,9 +28,31 @@ class Settings(BaseSettings):
     login_max_failures: int = 8
     login_lock_minutes: int = 10
 
+    # Media storage & FFmpeg (Step 2)
+    storage_dir: str = "./storage"
+    max_upload_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB
+    stream_sign_secret: str = "frameproof-dev-stream-secret-change-in-prod"
+    stream_url_ttl_seconds: int = 3600
+    ffmpeg_bin: str = "ffmpeg"
+    ffprobe_bin: str = "ffprobe"
+    media_max_frames: int = 5000
+    media_process_concurrency: int = 2
+    ocr_enabled: bool = True
+
+    # OpenAI-compatible ASR (SiliconFlow TeleSpeechASR / Whisper)
+    asr_base_url: str = "https://api.siliconflow.cn/v1/audio/transcriptions"
+    asr_api_key: str = ""
+    asr_model: str = "TeleAI/TeleSpeechASR"
+    asr_timeout_seconds: int = 180
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def resolved_storage_dir(self) -> Path:
+        raw = Path(self.storage_dir)
+        return raw if raw.is_absolute() else (_REPO_ROOT / raw).resolve()
 
 
 @lru_cache
