@@ -1,0 +1,77 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { parseSafeMarkdown, parseTimestampToSeconds, tokenizeInline } from "../src/lib/markdown.ts";
+import { createSseFrameParser, type SseFrame } from "../src/lib/sseParser.ts";
+
+test("SSE frame parser handles arbitrary 1-byte chunks with CRLF and comments", () => {
+  const payload =
+    ": keep-alive\r\n\r\n" +
+    'event: task-status\r\ndata: {"sequence":1,"stage":"QUEUED"}\r\n\r\n' +
+    'event: task-status\ndata: {"sequence":2,"stage":"ANALYSIS_COMPLETED"}\n\n';
+
+  const frames: SseFrame[] = [];
+  const comments: string[] = [];
+  const parser = createSseFrameParser(
+    (f) => frames.push(f),
+    (c) => comments.push(c),
+  );
+
+  // Feed 1 character at a time to stress CRLF boundary splitting
+  for (const ch of payload) {
+    parser.feed(ch);
+  }
+  parser.flush();
+
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0], "keep-alive");
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].event, "task-status");
+  assert.equal(JSON.parse(frames[0].data).sequence, 1);
+  assert.equal(JSON.parse(frames[1].data).stage, "ANALYSIS_COMPLETED");
+});
+
+test("parseTimestampToSeconds supports mm:ss, h:mm:ss, and long-minute formats", () => {
+  assert.equal(parseTimestampToSeconds("01:15"), 75);
+  assert.equal(parseTimestampToSeconds("1:02:03"), 3723);
+  assert.equal(parseTimestampToSeconds("123:45"), 7425);
+  assert.equal(parseTimestampToSeconds("01:99"), null);
+});
+
+test("Markdown parser strips <think>, skips timestamps inside code, and ignores raw HTML", () => {
+  const md = [
+    "<think>internal chain of thought</think>",
+    "> **核验提示**：请点击 [00:15] 复核",
+    "",
+    "# 课程总结",
+    "",
+    "- 二叉树前序遍历 `[00:30]` 见 [01:15] 与 <img src=x onerror=alert(1)>",
+    "",
+    "```python",
+    "# [02:00] inside fenced code must stay plain text",
+    "```",
+  ].join("\n");
+
+  const blocks = parseSafeMarkdown(md);
+  assert.equal(blocks.length, 4);
+  assert.equal(blocks[0].type, "callout");
+  assert.equal(blocks[1].type, "heading");
+  assert.equal(blocks[2].type, "list");
+  assert.equal(blocks[3].type, "codeblock");
+
+  if (blocks[2].type === "list") {
+    const tokens = blocks[2].items[0];
+    const tsTokens = tokens.filter((t) => t.type === "timestamp");
+    assert.equal(tsTokens.length, 1);
+    assert.equal(tsTokens[0].type === "timestamp" ? tsTokens[0].seconds : -1, 75);
+
+    const codeTokens = tokens.filter((t) => t.type === "code");
+    assert.equal(codeTokens.length, 1);
+    assert.equal(codeTokens[0].type === "code" ? codeTokens[0].value : "", "[00:30]");
+  }
+
+  // Raw HTML stays literal text token
+  const inline = tokenizeInline("hello <script>alert(1)</script> [00:10]");
+  assert.equal(inline[0].type, "text");
+  assert.ok(inline[0].value.includes("<script>"));
+});

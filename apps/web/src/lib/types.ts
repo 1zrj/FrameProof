@@ -1,0 +1,130 @@
+export type AnalysisMode = "GENERAL" | "LEARNING" | "REVIEW" | "CREATION";
+
+export type JobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "completed_with_warnings"
+  | "failed"
+  | "dead_lettered";
+
+export const TERMINAL_JOB_STATUSES = new Set<string>([
+  "completed",
+  "completed_with_warnings",
+  "failed",
+  "dead_lettered",
+]);
+
+export interface UserOut {
+  id: string;
+  username: string;
+  nickname: string;
+  role: string;
+  created_at: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  expires_at: string;
+  user: UserOut;
+}
+
+export interface MediaOut {
+  id: string;
+  filename: string;
+  content_hash: string | null;
+  size_bytes: number;
+  duration_ms: number | null;
+  status: string;
+  source_url: string | null;
+  created_at: string;
+}
+
+export interface MediaListResponse {
+  items: MediaOut[];
+  next_cursor: string | null;
+}
+
+export interface PlaybackUrlOut {
+  url: string;
+  expires_at: string;
+}
+
+export interface VerificationReport {
+  passed: boolean;
+  citation_match_rate: number;
+  claim_binding_rate: number;
+  timestamp_coverage_rate: number;
+  contradicted_claims: number;
+  unverified_claims: number;
+  missing_claims: number;
+  invalid_evidence_indexes: number[];
+}
+
+export interface AnalysisTrace {
+  model?: string;
+  estimated_tokens?: number;
+  json_retries?: number;
+  stage_duration_ms?: Record<string, number>;
+}
+
+export interface AnalysisJobOut {
+  id: string;
+  media_id: string;
+  job_type: string;
+  mode: AnalysisMode;
+  goal: string;
+  status: JobStatus;
+  stage: string;
+  sequence: number;
+  attempts: number;
+  plan_json?: Record<string, unknown> | null;
+  result_json?: {
+    markdown?: string;
+    structured?: Record<string, unknown>;
+  } | null;
+  evaluation_json?: VerificationReport | null;
+  trace_json?: AnalysisTrace | null;
+  error_type?: string | null;
+  error_message?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskEventPayload {
+  job_id: string;
+  media_id: string;
+  status: JobStatus;
+  stage: string;
+  sequence: number;
+  message: string;
+  result_markdown?: string | null;
+  evaluation?: VerificationReport | null;
+  trace?: AnalysisTrace | null;
+  error_message?: string | null;
+}
+
+export const MODE_OPTIONS: Array<{ value: AnalysisMode; label: string; hint: string }> = [
+  { value: "GENERAL", label: "通用分析", hint: "核心结论、时间戳证据与行动建议" },
+  { value: "LEARNING", label: "学习复习", hint: "知识大纲、重点、自测题与易错点" },
+  { value: "REVIEW", label: "内容审查", hint: "核查逻辑漏洞、夸大表述与存疑结论" },
+  { value: "CREATION", label: "内容创作", hint: "提取爆点片段、标题钩子与口播脚本" },
+];
+
+export const GOAL_PRESETS: Array<{ label: string; goal: string; mode: AnalysisMode }> = [
+  {
+    label: "学习笔记",
+    mode: "LEARNING",
+    goal: "整理本视频的知识框架、核心概念、易错点与 3 道自测题，并标注时间戳证据",
+  },
+  {
+    label: "会议纪要",
+    mode: "GENERAL",
+    goal: "提炼会议的核心决议、待办事项、关键数据及对应时间点证据",
+  },
+  {
+    label: "事实核查",
+    mode: "REVIEW",
+    goal: "审查视频中的核心论点，标注缺少依据、夸大或前后矛盾的说法及时间点",
+  },
+];

@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+:root {
+  --fp-bg: #0c0f14;
+  --fp-surface: #141922;
+  --fp-surface-2: #1c2330;
+  --fp-border: #263042;
+  --fp-border-input: #64748b;
+  --fp-text: #f1f5f9;
+  --fp-text-muted: #94a3b8;
+  --fp-accent: #f59e0b;
+  --fp-on-accent: #0c0f14;
+  --fp-accent-secondary: #38bdf8;
+  --fp-danger: #fb7185;
+  --fp-success: #34d399;
+  --fp-warning: #fbbf24;
+}
+
+@theme inline {
+  --color-bg: var(--fp-bg);
+  --color-surface: var(--fp-surface);
+  --color-surface-2: var(--fp-surface-2);
+  --color-border: var(--fp-border);
+  --color-border-input: var(--fp-border-input);
+  --color-text: var(--fp-text);
+  --color-text-muted: var(--fp-text-muted);
+  --color-accent: var(--fp-accent);
+  --color-on-accent: var(--fp-on-accent);
+  --color-accent-secondary: var(--fp-accent-secondary);
+  --color-danger: var(--fp-danger);
+  --color-success: var(--fp-success);
+  --color-warning: var(--fp-warning);
+  --font-sans: Inter, "Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--fp-bg);
+  color: var(--fp-text);
+  font-family: var(--font-sans);
+  min-height: 100%;
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--fp-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
