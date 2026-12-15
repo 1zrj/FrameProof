@@ -4,6 +4,15 @@ import { TERMINAL_JOB_STATUSES, type AnalysisMode, type TaskEventPayload } from 
 
 export { createSseFrameParser, isTerminalHttpStatus, type SseFrame } from "./sseParser";
 
+export interface SubscribeStreamOptions {
+  url: string;
+  signal: AbortSignal;
+  idleTimeoutMs?: number;
+  onEvent: (event: TaskEventPayload) => void;
+  onReconnecting?: (attempt: number) => void;
+  onTerminalError?: (message: string) => void;
+}
+
 export interface SubscribeAnalysisOptions {
   mediaId: string;
   goal: string;
@@ -16,26 +25,18 @@ export interface SubscribeAnalysisOptions {
 }
 
 /**
- * Subscribe to `/api/analysis/jobs/events` with:
- * - Bearer auth (unlike browser EventSource which cannot send headers)
- * - 45s idle/heartbeat timeout
- * - Monotonic sequence deduplication
- * - Exponential backoff reset ONLY when `event.stage` changes
+ * Subscribe to any FrameProof SSE endpoint with Bearer auth, 45s idle/heartbeat timeout,
+ * monotonic sequence deduplication, and exponential backoff reset ONLY on stage change.
  */
-export async function subscribeAnalysisEvents(opts: SubscribeAnalysisOptions): Promise<void> {
+export async function subscribeMediaEvents(opts: SubscribeStreamOptions): Promise<void> {
   const {
-    mediaId,
-    goal,
-    mode,
+    url,
     signal,
     idleTimeoutMs = 45_000,
     onEvent,
     onReconnecting,
     onTerminalError,
   } = opts;
-
-  const sp = new URLSearchParams({ media_id: mediaId, goal, mode });
-  const url = `/api/analysis/jobs/events?${sp.toString()}`;
 
   let lastSequence = 0;
   let lastStage = "";
@@ -133,4 +134,20 @@ export async function subscribeAnalysisEvents(opts: SubscribeAnalysisOptions): P
       if (idleTimer) clearTimeout(idleTimer);
     }
   }
+}
+
+export function subscribeAnalysisEvents(opts: SubscribeAnalysisOptions): Promise<void> {
+  const sp = new URLSearchParams({
+    media_id: opts.mediaId,
+    goal: opts.goal,
+    mode: opts.mode,
+  });
+  return subscribeMediaEvents({
+    url: `/api/analysis/jobs/events?${sp.toString()}`,
+    signal: opts.signal,
+    idleTimeoutMs: opts.idleTimeoutMs,
+    onEvent: opts.onEvent,
+    onReconnecting: opts.onReconnecting,
+    onTerminalError: opts.onTerminalError,
+  });
 }

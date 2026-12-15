@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from frameproof_api.config import get_settings
 from frameproof_api.db import dispose_db
 from frameproof_api.errors import AppError
+from frameproof_api.routers import admin as admin_router
 from frameproof_api.routers import analysis as analysis_router
 from frameproof_api.routers import auth as auth_router
 from frameproof_api.routers import health as health_router
@@ -59,6 +60,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router.router)
     app.include_router(media_router.router)
     app.include_router(analysis_router.router)
+    app.include_router(admin_router.router)
     return app
 
 

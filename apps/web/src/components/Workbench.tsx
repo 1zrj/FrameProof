@@ -9,6 +9,7 @@ import {
   LogOut,
   Search,
   ShieldCheck,
+  Sparkles,
   X,
 } from "lucide-react";
 
@@ -20,6 +21,13 @@ import {
   getStoredToken,
   getStoredUser,
 } from "@/lib/api";
+import {
+  DEMO_EVALUATION,
+  DEMO_MARKDOWN,
+  DEMO_MEDIA,
+  DEMO_PLAN,
+  DEMO_USER,
+} from "@/lib/demoData";
 import { subscribeAnalysisEvents } from "@/lib/sse";
 import {
   TERMINAL_JOB_STATUSES,
@@ -30,6 +38,7 @@ import {
 import { AgentDrawer, type ActiveTaskState } from "./AgentDrawer";
 import { AuthModal } from "./AuthModal";
 import { MediaCard } from "./MediaCard";
+import { TranscriptDrawer } from "./TranscriptDrawer";
 import { UploadDropzone } from "./UploadDropzone";
 
 interface ToastState {
@@ -39,6 +48,7 @@ interface ToastState {
 
 export function Workbench() {
   const [user, setUser] = useState<UserOut | null>(null);
+  const [demoMode, setDemoMode] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
 
   const [mediaList, setMediaList] = useState<MediaOut[]>([]);
@@ -47,8 +57,10 @@ export function Workbench() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [downloadingAudioId, setDownloadingAudioId] = useState<string | null>(null);
 
   const [selectedMedia, setSelectedMedia] = useState<MediaOut | null>(null);
+  const [transcriptMedia, setTranscriptMedia] = useState<MediaOut | null>(null);
   const [tasksByMedia, setTasksByMedia] = useState<Record<string, ActiveTaskState>>({});
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -100,8 +112,46 @@ export function Workbench() {
     [showToast],
   );
 
-  // Hydrate auth session on mount & listen for 401 expiry
+  const activateDemoMode = useCallback(() => {
+    stopAllStreams();
+    setDemoMode(true);
+    setUser(DEMO_USER);
+    setMediaList([DEMO_MEDIA]);
+    setNextCursor(null);
+    setTasksByMedia({
+      [DEMO_MEDIA.id]: {
+        mediaId: DEMO_MEDIA.id,
+        goal: "整理本视频的知识框架、核心概念、易错点与 3 道自测题",
+        mode: "LEARNING",
+        routeReason: "目标包含学习/笔记关键词",
+        status: "completed",
+        stage: "ANALYSIS_COMPLETED",
+        message: "Demo 示例分析已完成",
+        reconnectingAttempt: 0,
+        plan: DEMO_PLAN,
+        resultMarkdown: DEMO_MARKDOWN,
+        evaluation: DEMO_EVALUATION,
+        trace: {
+          model: "demo-deepseek-v3.2",
+          rounds: 2,
+          stage_duration_ms: { VIDEO_CONTEXT: 4200, RETRIEVAL: 320, PLANNER: 650, EXECUTOR: 2100, CRITIC: 480 },
+        },
+        errorMessage: null,
+        startedAt: Date.now(),
+      },
+    });
+    setSelectedMedia(DEMO_MEDIA);
+    showToast("info", "已进入离线 Demo 模式（零后端即可体验完整工作台交互）");
+  }, [stopAllStreams, showToast]);
+
+  // Hydrate auth session or ?demo on mount & listen for 401 expiry
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("demo")) {
+      activateDemoMode();
+      return;
+    }
+
     const stored = getStoredUser();
     const token = getStoredToken();
     if (stored && token) {
@@ -120,6 +170,7 @@ export function Workbench() {
       setUser(null);
       setMediaList([]);
       setSelectedMedia(null);
+      setTranscriptMedia(null);
       setTasksByMedia({});
       setAuthOpen(true);
       showToast("error", "登录状态已过期，请重新登录。");
@@ -130,29 +181,53 @@ export function Workbench() {
       window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
       stopAllStreams();
     };
-  }, [stopAllStreams, showToast]);
+  }, [activateDemoMode, stopAllStreams, showToast]);
 
-  // Debounced search fetch when authenticated
+  // Debounced search fetch when authenticated (skip in offline Demo mode)
   useEffect(() => {
-    if (!user) return;
+    if (!user || demoMode) return;
     const t = setTimeout(() => {
       void fetchMedia({ query: searchQuery });
     }, 250);
     return () => clearTimeout(t);
-  }, [user, searchQuery, fetchMedia]);
+  }, [user, demoMode, searchQuery, fetchMedia]);
 
   async function handleLogout() {
     stopAllStreams();
-    await api.logout().catch(() => {});
-    clearAuthSession();
+    if (!demoMode) {
+      await api.logout().catch(() => {});
+      clearAuthSession();
+    }
+    setDemoMode(false);
     setUser(null);
     setMediaList([]);
     setSelectedMedia(null);
+    setTranscriptMedia(null);
     setTasksByMedia({});
-    showToast("info", "已退出登录");
+    showToast("info", demoMode ? "已退出 Demo 模式" : "已退出登录");
+  }
+
+  async function handleDownloadAudio(media: MediaOut) {
+    if (demoMode) {
+      showToast("info", "离线 Demo 模式无法导出真实 MP3，登录后可一键流式提取音频。");
+      return;
+    }
+    setDownloadingAudioId(media.id);
+    try {
+      await api.downloadAudioMp3(media.id, media.filename);
+      showToast("success", `已开始下载 ${media.filename} 的 MP3 音频`);
+    } catch (err) {
+      showToast("error", err instanceof ApiError ? err.message : "音频提取失败");
+    } finally {
+      setDownloadingAudioId(null);
+    }
   }
 
   async function handleDelete(media: MediaOut) {
+    if (demoMode) {
+      showToast("info", "离线 Demo 模式不支持删除示例视频。");
+      return;
+    }
     const running = tasksByMedia[media.id] && !TERMINAL_JOB_STATUSES.has(tasksByMedia[media.id].status);
     const prompt = running
       ? `视频「${media.filename}」正在后台分析中，确定终止并删除吗？`
@@ -282,6 +357,28 @@ export function Workbench() {
 
   const handleStartTask = useCallback(
     async (media: MediaOut, goal: string, mode: AnalysisMode, routeReason?: string) => {
+      if (demoMode) {
+        setTasksByMedia((prev) => ({
+          ...prev,
+          [media.id]: {
+            mediaId: media.id,
+            goal,
+            mode,
+            routeReason,
+            status: "completed",
+            stage: "ANALYSIS_COMPLETED",
+            message: "Demo 分析已完成",
+            reconnectingAttempt: 0,
+            plan: DEMO_PLAN,
+            resultMarkdown: DEMO_MARKDOWN,
+            evaluation: DEMO_EVALUATION,
+            trace: { model: "demo-deepseek-v3.2", rounds: 2 },
+            errorMessage: null,
+            startedAt: Date.now(),
+          },
+        }));
+        return;
+      }
       let job;
       try {
         job = await api.createAnalysisJob(media.id, goal, mode);
@@ -294,7 +391,7 @@ export function Workbench() {
       }
       attachJobStream(media, job, goal, mode, routeReason);
     },
-    [attachJobStream],
+    [attachJobStream, demoMode],
   );
 
   const handleRevisePlan = useCallback(
@@ -305,10 +402,25 @@ export function Workbench() {
       tasks: string[],
       comment: string,
     ) => {
+      if (demoMode) {
+        setTasksByMedia((prev) => {
+          const cur = prev[media.id];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [media.id]: {
+              ...cur,
+              plan: { tasks, rationale: comment || "Demo 计划修订" },
+            },
+          };
+        });
+        showToast("success", "Demo 模式下已更新执行计划预览");
+        return;
+      }
       const job = await api.revisePlan(media.id, goal, mode, tasks, comment);
       attachJobStream(media, job, goal, mode);
     },
-    [attachJobStream],
+    [attachJobStream, demoMode, showToast],
   );
 
   const runningTasksCount = Object.values(tasksByMedia).filter(
@@ -397,12 +509,13 @@ export function Workbench() {
       {/* Main Content */}
       <main className="mx-auto max-w-6xl space-y-8 px-4 py-8 sm:px-6">
         <UploadDropzone
-          authenticated={Boolean(user)}
+          userId={user?.id ?? null}
+          demoMode={demoMode}
           onRequireAuth={() => setAuthOpen(true)}
           onUploaded={(media) => {
             setMediaList((prev) => [media, ...prev]);
             setSelectedMedia(media);
-            showToast("success", `已上传 ${media.filename}，可以开始分析啦`);
+            showToast("success", `已入库 ${media.filename}，可以开始分析啦`);
           }}
           onError={(msg) => showToast("error", msg)}
         />
@@ -442,13 +555,23 @@ export function Workbench() {
               <p className="mt-1 text-xs text-text-muted">
                 支持本地视频流式播放、确定性时间戳证据校验与多模式结构化报告
               </p>
-              <button
-                type="button"
-                onClick={() => setAuthOpen(true)}
-                className="mt-5 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-on-accent transition hover:brightness-110"
-              >
-                立即登录 / 注册
-              </button>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setAuthOpen(true)}
+                  className="rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-on-accent transition hover:brightness-110"
+                >
+                  立即登录 / 注册
+                </button>
+                <button
+                  type="button"
+                  onClick={activateDemoMode}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-border-input bg-surface-2 px-5 py-2.5 text-sm font-medium text-text transition hover:border-accent hover:text-accent"
+                >
+                  <Sparkles className="h-4 w-4 text-accent" />
+                  离线 Demo 体验
+                </button>
+              </div>
             </div>
           ) : listLoading ? (
             <div className="flex items-center justify-center py-16 text-sm text-text-muted">
@@ -475,7 +598,10 @@ export function Workbench() {
                       media={item}
                       analyzingStage={analyzingStage}
                       deleting={deletingId === item.id}
+                      downloadingAudio={downloadingAudioId === item.id}
                       onOpenAgent={(m) => setSelectedMedia(m)}
+                      onOpenTranscript={(m) => setTranscriptMedia(m)}
+                      onDownloadAudio={(m) => void handleDownloadAudio(m)}
                       onDelete={(m) => void handleDelete(m)}
                     />
                   );
@@ -518,6 +644,7 @@ export function Workbench() {
       <AgentDrawer
         media={selectedMedia}
         activeTask={selectedMedia ? tasksByMedia[selectedMedia.id] ?? null : null}
+        demoMode={demoMode}
         onClose={() => setSelectedMedia(null)}
         onStartTask={handleStartTask}
         onRevisePlan={handleRevisePlan}
@@ -528,6 +655,12 @@ export function Workbench() {
             return next;
           });
         }}
+      />
+
+      <TranscriptDrawer
+        media={transcriptMedia}
+        demoMode={demoMode}
+        onClose={() => setTranscriptMedia(null)}
       />
     </div>
   );

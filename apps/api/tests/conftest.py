@@ -34,8 +34,8 @@ async def _clean_database(
     async with engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE TABLE agent_feedback, follow_up_messages, video_chunks, "
-                "analysis_jobs, video_segments, media_files, sessions, users CASCADE"
+                "TRUNCATE TABLE upload_sessions, agent_feedback, follow_up_messages, "
+                "video_chunks, analysis_jobs, video_segments, media_files, sessions, users CASCADE"
             )
         )
     yield

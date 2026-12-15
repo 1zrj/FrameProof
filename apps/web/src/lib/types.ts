@@ -38,7 +38,17 @@ export interface MediaOut {
   duration_ms: number | null;
   status: string;
   source_url: string | null;
+  transcript_text?: string | null;
   created_at: string;
+}
+
+export interface UrlImportJobOut {
+  job_id: string;
+  media_id: string;
+  status: string;
+  stage: string;
+  media?: MediaOut | null;
+  error_message?: string | null;
 }
 
 export interface MediaListResponse {

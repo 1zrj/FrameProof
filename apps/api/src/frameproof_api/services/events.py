@@ -19,8 +19,11 @@ NOTIFY_CHANNEL = "frameproof_task_events"
 
 _STAGE_MESSAGES: dict[str, str] = {
     "QUEUED": "任务已入队，等待执行…",
+    "MANUAL_REPLAY": "管理员已触发手动重放，排队执行中…",
     "REVISION_PENDING": "已收到修订计划，排队重跑中…",
     "CONSUMING": "Worker 已领取任务，准备开始…",
+    "URL_DOWNLOADING": "正在通过 yt-dlp 下载在线视频…",
+    "TRANSCRIBING": "正在执行全视频语音转文字（ASR）…",
     "VIDEO_CONTEXT": "正在解析视频音轨与关键帧画面…",
     "CONTEXT_COMPLETED": "多模态视频上下文已就绪",
     "RETRIEVAL": "正在执行 5 分钟分块与 pgvector 混合证据检索…",

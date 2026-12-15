@@ -26,6 +26,11 @@ import {
 
 import { ApiError, api } from "@/lib/api";
 import {
+  DEMO_EVIDENCE_DETAILS,
+  DEMO_EVIDENCE_HITS,
+  DEMO_FOLLOWUPS,
+} from "@/lib/demoData";
+import {
   GOAL_PRESETS,
   MODE_OPTIONS,
   TERMINAL_JOB_STATUSES,
@@ -60,6 +65,7 @@ export interface ActiveTaskState {
 interface AgentDrawerProps {
   media: MediaOut | null;
   activeTask: ActiveTaskState | null;
+  demoMode?: boolean;
   onClose: () => void;
   onStartTask: (
     media: MediaOut,
@@ -95,6 +101,7 @@ function formatMs(ms: number): string {
 export function AgentDrawer({
   media,
   activeTask,
+  demoMode = false,
   onClose,
   onStartTask,
   onRevisePlan,
@@ -162,6 +169,12 @@ export function AgentDrawer({
     if (savedGoal) setGoal(savedGoal);
     if (savedMode && MODE_OPTIONS.some((m) => m.value === savedMode)) setModeSelection(savedMode);
 
+    if (demoMode) {
+      setPlaybackUrl(null);
+      setPlaybackError("离线 Demo 模式（无真实视频流，点击 [mm:ss] 仍可体验交互反馈）");
+      return;
+    }
+
     api
       .getPlaybackUrl(media.id)
       .then((res) => {
@@ -182,6 +195,10 @@ export function AgentDrawer({
   // Load existing follow-up history when result is ready
   useEffect(() => {
     if (!media || !activeTask?.resultMarkdown) return;
+    if (demoMode) {
+      setFollowUps(DEMO_FOLLOWUPS);
+      return;
+    }
     let cancelled = false;
     api
       .listFollowUps(media.id, activeTask.goal, activeTask.mode)
@@ -192,7 +209,7 @@ export function AgentDrawer({
     return () => {
       cancelled = true;
     };
-  }, [media, activeTask?.goal, activeTask?.mode, activeTask?.resultMarkdown]);
+  }, [media, demoMode, activeTask?.goal, activeTask?.mode, activeTask?.resultMarkdown]);
 
   // Persist draft edits per media
   useEffect(() => {
@@ -302,6 +319,13 @@ export function AgentDrawer({
   async function handleSearchEvidence(e: React.FormEvent) {
     e.preventDefault();
     if (!media || !evidenceQuery.trim()) return;
+    if (demoMode) {
+      const q = evidenceQuery.trim().toLowerCase();
+      setEvidenceHits(
+        DEMO_EVIDENCE_HITS.filter((h) => h.snippet.toLowerCase().includes(q) || q.length <= 2),
+      );
+      return;
+    }
     const ver = ++evidenceReqVer.current;
     setEvidenceLoading(true);
     try {
@@ -318,6 +342,11 @@ export function AgentDrawer({
     if (!media) return;
     seekVideo(Math.floor(hit.start_ms / 1000));
     if (expandedDetail[hit.start_ms]) return;
+    if (demoMode) {
+      const demoDetail = DEMO_EVIDENCE_DETAILS[hit.start_ms];
+      if (demoDetail) setExpandedDetail((prev) => ({ ...prev, [hit.start_ms]: demoDetail }));
+      return;
+    }
     setLoadingDetailMs(hit.start_ms);
     try {
       const detail = await api.getEvidenceDetail(media.id, hit.start_ms);
@@ -334,6 +363,20 @@ export function AgentDrawer({
     if (!media || !activeTask || followUpLoading) return;
     const q = followUpInput.trim();
     if (!q) return;
+    if (demoMode) {
+      setFollowUps((prev) => [
+        ...prev,
+        {
+          id: `demo-${Date.now()}`,
+          question: q,
+          answer: `（Demo 模拟回答）已调用 \`searchEvidence\` 检索到相关片段 [01:12] 与 [06:18]，可点击时间戳核验原文。`,
+          citations_json: [{ start_ms: 60_000, source: "ASR+OCR" }],
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      setFollowUpInput("");
+      return;
+    }
     setFollowUpError(null);
     setFollowUpLoading(true);
     try {
@@ -350,6 +393,7 @@ export function AgentDrawer({
   async function handleFeedback(rating: -1 | 1) {
     if (!media || !activeTask) return;
     setFeedbackRating(rating);
+    if (demoMode) return;
     await api.submitFeedback(media.id, activeTask.goal, activeTask.mode, rating).catch(() => {});
   }
 

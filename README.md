@@ -19,7 +19,7 @@ Upload a video or paste a link, choose an analysis mode (General, Learning, Revi
 - [x] **Step 3**: Single-pass Video Agent + deterministic `EvidenceVerifier` + `SKIP LOCKED` queue + PG `LISTEN/NOTIFY` SSE
 - [x] **Step 4**: Next.js 15 workbench + Studio Slate/Amber design tokens (WCAG AA/AAA) + clickable `[mm:ss]` video player + SSE progress
 - [x] **Step 5**: 2-round `Planner -> Executor -> Critic` + `AUTO` mode routing + `pgvector` HNSW hybrid retrieval + plan editor + follow-up Q&A (`searchEvidence` tool) + feedback & rate limiting
-- [ ] **Step 6**: Resumable chunked upload + `yt-dlp` import + E2E tests
+- [x] **Step 6**: 5MB resumable chunked upload + SSRF-safe `yt-dlp` URL import + standalone ASR transcript & streaming MP3 audio + offline `/?demo` mode + admin failed-job replay
 
 ## Quickstart (Full Stack)
 

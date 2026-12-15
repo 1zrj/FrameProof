@@ -4,9 +4,10 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import quote
 
 import aiofiles
-from fastapi import APIRouter, Depends, File, Header, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,19 +16,29 @@ from frameproof_api.db import get_db
 from frameproof_api.deps import get_current_user
 from frameproof_api.errors import AppError
 from frameproof_api.models.auth import User
+from frameproof_api.schemas.analysis import AnalysisJobOut
 from frameproof_api.schemas.media import (
+    InitUploadRequest,
+    InitUploadResponse,
     MediaListResponse,
     MediaOut,
     PlaybackUrlOut,
+    UploadStatusResponse,
+    UrlImportJobOut,
+    UrlImportRequest,
     VideoSegmentOut,
 )
 from frameproof_api.services.auth import AuthService
+from frameproof_api.services.events import stream_job_events
 from frameproof_api.services.media import (
     MediaService,
     guess_video_mime,
     sign_stream_url,
     verify_stream_signature,
 )
+from frameproof_api.services.media_tools import MediaToolsService, stream_mp3_audio
+from frameproof_api.services.uploads import ChunkUploadService
+from frameproof_api.services.url_import import UrlImportService
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 _optional_bearer = HTTPBearer(auto_error=False)
@@ -72,6 +83,9 @@ async def _iter_file_range(path: Path, start: int, end: int) -> AsyncIterator[by
             yield chunk
 
 
+# ── Direct & Resumable Chunked Upload ─────────────────────────────────────────
+
+
 @router.post("/upload", response_model=MediaOut, status_code=status.HTTP_201_CREATED)
 async def upload_media(
     file: Annotated[UploadFile, File(...)],
@@ -80,6 +94,130 @@ async def upload_media(
 ) -> MediaOut:
     media = await MediaService(db).upload_direct(user.id, file)
     return MediaOut.model_validate(media)
+
+
+@router.post(
+    "/uploads/init",
+    response_model=InitUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def init_chunked_upload(
+    payload: InitUploadRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> InitUploadResponse:
+    session = await ChunkUploadService(db).init_upload(
+        user_id=user.id,
+        filename=payload.filename,
+        total_chunks=payload.total_chunks,
+        size_bytes=payload.size_bytes,
+        fingerprint=payload.fingerprint,
+    )
+    return InitUploadResponse(upload_id=session.id, expires_at=session.expires_at)
+
+
+@router.get("/uploads/{upload_id}", response_model=UploadStatusResponse)
+async def get_upload_status(
+    upload_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    fingerprint: Annotated[str | None, Query()] = None,
+) -> UploadStatusResponse:
+    session = await ChunkUploadService(db).get_status(
+        user_id=user.id,
+        upload_id=upload_id,
+        fingerprint=fingerprint,
+    )
+    uploaded = sorted(int(k) for k in (session.uploaded_parts or {}))
+    return UploadStatusResponse(
+        upload_id=session.id,
+        total_chunks=session.total_chunks,
+        uploaded_chunks=uploaded,
+        media_id=session.media_id,
+    )
+
+
+@router.put("/uploads/{upload_id}/chunks/{chunk_index}", status_code=status.HTTP_204_NO_CONTENT)
+async def put_upload_chunk(
+    upload_id: uuid.UUID,
+    chunk_index: int,
+    request: Request,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> None:
+    data = await request.body()
+    await ChunkUploadService(db).upload_chunk(
+        user_id=user.id,
+        upload_id=upload_id,
+        chunk_index=chunk_index,
+        data=data,
+    )
+
+
+@router.post(
+    "/uploads/{upload_id}/complete",
+    response_model=MediaOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def complete_chunked_upload(
+    upload_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> MediaOut:
+    media = await ChunkUploadService(db).complete_upload(
+        user_id=user.id,
+        upload_id=upload_id,
+    )
+    return MediaOut.model_validate(media)
+
+
+@router.delete("/uploads/{upload_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def abandon_chunked_upload(
+    upload_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> None:
+    await ChunkUploadService(db).abandon_upload(user_id=user.id, upload_id=upload_id)
+
+
+# ── Async Online URL Import (yt-dlp + SSRF Guard) ────────────────────────────
+
+
+@router.post("/import-url", response_model=UrlImportJobOut, status_code=status.HTTP_202_ACCEPTED)
+async def start_url_import(
+    payload: UrlImportRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> UrlImportJobOut:
+    job, media = await UrlImportService(db).enqueue_import(user_id=user.id, url=payload.url)
+    return UrlImportJobOut(
+        job_id=job.id,
+        media_id=media.id,
+        status=job.status,
+        stage=job.stage,
+        media=MediaOut.model_validate(media),
+        error_message=job.error_message,
+    )
+
+
+@router.get("/import-url/{job_id}", response_model=UrlImportJobOut)
+async def get_url_import_status(
+    job_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> UrlImportJobOut:
+    job, media = await UrlImportService(db).get_import_job(user_id=user.id, job_id=job_id)
+    return UrlImportJobOut(
+        job_id=job.id,
+        media_id=job.media_id,
+        status=job.status,
+        stage=job.stage,
+        media=MediaOut.model_validate(media) if media is not None else None,
+        error_message=job.error_message,
+    )
+
+
+# ── Library, Playback, Segments & Media Tools ────────────────────────────────
 
 
 @router.get("", response_model=MediaListResponse)
@@ -161,6 +299,73 @@ async def stream_media(
         status_code=status.HTTP_200_OK,
         media_type=mime,
         headers=headers,
+    )
+
+
+@router.post("/{media_id}/transcribe", response_model=AnalysisJobOut)
+async def enqueue_transcription(
+    media_id: uuid.UUID,
+    response: Response,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> AnalysisJobOut:
+    job, from_cache = await MediaToolsService(db).enqueue_transcription(
+        user_id=user.id,
+        media_id=media_id,
+    )
+    response.status_code = status.HTTP_200_OK if from_cache else status.HTTP_202_ACCEPTED
+    return AnalysisJobOut.model_validate(job)
+
+
+@router.get("/{media_id}/transcribe/status", response_model=AnalysisJobOut)
+async def get_transcription_status(
+    media_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> AnalysisJobOut:
+    job = await MediaToolsService(db).get_latest_transcription_job(
+        user_id=user.id,
+        media_id=media_id,
+    )
+    return AnalysisJobOut.model_validate(job)
+
+
+@router.get("/{media_id}/transcribe/events")
+async def stream_transcription_events(
+    media_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> StreamingResponse:
+    job = await MediaToolsService(db).get_latest_transcription_job(
+        user_id=user.id,
+        media_id=media_id,
+    )
+    return StreamingResponse(
+        stream_job_events(job.id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/{media_id}/audio")
+async def download_audio_mp3(
+    media_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> StreamingResponse:
+    service = MediaService(db)
+    media = await service.get_owned_media(user.id, media_id)
+    path = service.resolve_local_file(media)
+    mp3_name = f"{Path(media.filename).stem}.mp3"
+    encoded = quote(mp3_name)
+    return StreamingResponse(
+        stream_mp3_audio(path),
+        media_type="audio/mpeg",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
     )
 
 

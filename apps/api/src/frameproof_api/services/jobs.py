@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,8 +32,10 @@ from frameproof_api.services.agent import (
 )
 from frameproof_api.services.events import publish_job_event
 from frameproof_api.services.media import MediaService
+from frameproof_api.services.media_tools import MediaToolsService
 from frameproof_api.services.pipeline import VideoContextBuilder
 from frameproof_api.services.retrieval import EmbeddingClient, HybridRetrievalService
+from frameproof_api.services.url_import import UrlImportService
 
 logger = logging.getLogger(__name__)
 
@@ -287,12 +289,11 @@ class AnalysisWorker:
 
     async def claim_next_job(self, db: AsyncSession) -> AnalysisJob | None:
         """Atomically claim one queued job using PostgreSQL FOR UPDATE SKIP LOCKED."""
-        now = datetime.now(UTC)
         stmt = (
             select(AnalysisJob)
             .where(
                 AnalysisJob.status == "queued",
-                AnalysisJob.next_run_at <= now,
+                AnalysisJob.next_run_at <= func.now(),
             )
             .order_by(AnalysisJob.created_at.asc())
             .limit(1)
@@ -340,6 +341,45 @@ class AnalysisWorker:
                 return job
 
             try:
+                if job.job_type == "URL_IMPORT":
+                    await self._advance_stage(db, job, "URL_DOWNLOADING")
+                    imported = await UrlImportService(db, settings=self.settings).execute_import(
+                        job, media
+                    )
+                    job.result_json = {
+                        "media_id": str(imported.id),
+                        "filename": imported.filename,
+                    }
+                    job.status = "completed"
+                    job.stage = "ANALYSIS_COMPLETED"
+                    job.error_type = None
+                    job.error_message = None
+                    job.sequence += 1
+                    await publish_job_event(db, job)
+                    await db.commit()
+                    await db.refresh(job)
+                    return job
+
+                if job.job_type == "TRANSCRIBE":
+                    await self._advance_stage(db, job, "TRANSCRIBING")
+                    transcript = await MediaToolsService(
+                        db, settings=self.settings
+                    ).execute_transcription(media)
+                    job.result_json = {
+                        "markdown": transcript,
+                        "transcript": transcript,
+                        "char_count": len(transcript),
+                    }
+                    job.status = "completed"
+                    job.stage = "ANALYSIS_COMPLETED"
+                    job.error_type = None
+                    job.error_message = None
+                    job.sequence += 1
+                    await publish_job_event(db, job)
+                    await db.commit()
+                    await db.refresh(job)
+                    return job
+
                 # Stage 1: VideoContext (load existing segments or build via dual-branch pipeline)
                 await self._advance_stage(db, job, "VIDEO_CONTEXT")
                 t0 = time.perf_counter()
@@ -445,6 +485,8 @@ class AnalysisWorker:
                 return job
 
             except Exception as exc:
+                if job.job_type == "URL_IMPORT":
+                    media.status = "FAILED"
                 permanent = isinstance(exc, (ValueError, FileNotFoundError, LookupError))
                 await self._mark_failed(db, job, exc, permanent=permanent)
                 await db.refresh(job)

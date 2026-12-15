@@ -10,6 +10,7 @@ import type {
   MediaOut,
   PlaybackUrlOut,
   RouteModeResponse,
+  UrlImportJobOut,
   UserOut,
 } from "./types";
 
@@ -218,6 +219,49 @@ export const api = {
 
   deleteMedia(mediaId: string): Promise<void> {
     return requestJson<void>(`/api/media/${mediaId}`, { method: "DELETE" });
+  },
+
+  startUrlImport(url: string): Promise<UrlImportJobOut> {
+    return requestJson<UrlImportJobOut>("/api/media/import-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+  },
+
+  getUrlImportStatus(jobId: string): Promise<UrlImportJobOut> {
+    return requestJson<UrlImportJobOut>(`/api/media/import-url/${jobId}`);
+  },
+
+  startTranscription(mediaId: string): Promise<AnalysisJobOut> {
+    return requestJson<AnalysisJobOut>(`/api/media/${mediaId}/transcribe`, {
+      method: "POST",
+    });
+  },
+
+  getTranscriptionStatus(mediaId: string): Promise<AnalysisJobOut> {
+    return requestJson<AnalysisJobOut>(`/api/media/${mediaId}/transcribe/status`);
+  },
+
+  async downloadAudioMp3(mediaId: string, filename: string): Promise<void> {
+    const token = getStoredToken();
+    const res = await fetch(`/api/media/${mediaId}/audio`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      const detail =
+        body && typeof body === "object" && "detail" in body
+          ? String(body.detail)
+          : `音频提取失败 (HTTP ${res.status})`;
+      throw new ApiError(res.status, `HTTP_${res.status}`, detail);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${filename.replace(/\.[^.]+$/, "")}.mp3`;
+    a.click();
+    URL.revokeObjectURL(url);
   },
 
   routeMode(goal: string): Promise<RouteModeResponse> {

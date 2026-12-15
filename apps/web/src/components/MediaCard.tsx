@@ -1,6 +1,6 @@
 "use client";
 
-import { Clock, Film, HardDrive, Loader2, Sparkles, Trash2 } from "lucide-react";
+import { Clock, FileText, Film, HardDrive, Loader2, Music, Sparkles, Trash2 } from "lucide-react";
 
 import type { MediaOut } from "@/lib/types";
 
@@ -8,7 +8,10 @@ interface MediaCardProps {
   media: MediaOut;
   analyzingStage?: string;
   deleting?: boolean;
+  downloadingAudio?: boolean;
   onOpenAgent: (media: MediaOut) => void;
+  onOpenTranscript: (media: MediaOut) => void;
+  onDownloadAudio: (media: MediaOut) => void;
   onDelete: (media: MediaOut) => void;
 }
 
@@ -38,7 +41,10 @@ export function MediaCard({
   media,
   analyzingStage,
   deleting,
+  downloadingAudio,
   onOpenAgent,
+  onOpenTranscript,
+  onDownloadAudio,
   onDelete,
 }: MediaCardProps) {
   const createdLabel = new Date(media.created_at).toLocaleString("zh-CN", {
@@ -57,10 +63,7 @@ export function MediaCard({
               <Film className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h3
-                title={media.filename}
-                className="truncate text-sm font-semibold text-text"
-              >
+              <h3 title={media.filename} className="truncate text-sm font-semibold text-text">
                 {media.filename}
               </h3>
               <p className="text-xs text-text-muted">{createdLabel}</p>
@@ -104,14 +107,40 @@ export function MediaCard({
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={() => onOpenAgent(media)}
-        className="flex w-full items-center justify-center gap-2 rounded-xl border border-accent/40 bg-accent/10 px-3 py-2 text-sm font-medium text-accent transition hover:bg-accent hover:text-on-accent"
-      >
-        <Sparkles className="h-4 w-4" />
-        {analyzingStage ? "查看实时分析进度" : "打开 Video Agent"}
-      </button>
+      {/* 3-Button Action Dock */}
+      <div className="grid grid-cols-3 gap-2">
+        <button
+          type="button"
+          disabled={downloadingAudio}
+          onClick={() => onDownloadAudio(media)}
+          className="inline-flex items-center justify-center gap-1 rounded-xl border border-border bg-bg px-2 py-2 text-xs text-text-muted transition hover:border-border-input hover:text-text disabled:opacity-50"
+        >
+          {downloadingAudio ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Music className="h-3.5 w-3.5" />
+          )}
+          音频
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenTranscript(media)}
+          className="inline-flex items-center justify-center gap-1 rounded-xl border border-border bg-bg px-2 py-2 text-xs text-text-muted transition hover:border-accent-secondary hover:text-accent-secondary"
+        >
+          <FileText className="h-3.5 w-3.5" />
+          逐字稿
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenAgent(media)}
+          className="inline-flex items-center justify-center gap-1 rounded-xl border border-accent/40 bg-accent/10 px-2 py-2 text-xs font-semibold text-accent transition hover:bg-accent hover:text-on-accent"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          Agent
+        </button>
+      </div>
     </article>
   );
 }
