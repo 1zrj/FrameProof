@@ -2,6 +2,21 @@ from __future__ import annotations
 
 from frameproof_api.schemas.analysis import AnalysisResultPayload, VerificationReport
 
+_SECTION_TITLES: dict[str, str] = {
+    "outline": "知识大纲",
+    "keypoints": "核心要点",
+    "quiz": "自测题",
+    "pitfalls": "易错点",
+    "fallacies": "逻辑漏洞",
+    "exaggerations": "夸大表述",
+    "omissions": "关键遗漏",
+    "doubtful": "存疑结论",
+    "highlights": "高光爆点",
+    "titles": "备选标题",
+    "intro": "开头钩子",
+    "script": "口播脚本",
+}
+
 
 def format_timestamp_ms(ms: int) -> str:
     total_seconds = max(0, ms // 1000)
@@ -51,7 +66,8 @@ def render_analysis_markdown(
         for heading, bullets in result.sections.items():
             if not bullets:
                 continue
-            lines.append(f"## {heading}")
+            label = _SECTION_TITLES.get(heading.lower(), heading)
+            lines.append(f"## {label}")
             lines.append("")
             for bullet in bullets:
                 lines.append(f"- {bullet}")

@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 AnalysisMode = Literal["GENERAL", "LEARNING", "REVIEW", "CREATION"]
 EvidenceSource = Literal["ASR", "OCR", "ASR+OCR"]
@@ -42,6 +42,30 @@ class ConclusionItem(BaseModel):
     evidence_indexes: list[int] = Field(default_factory=list)
 
 
+def _coerce_text_item(item: Any) -> str:
+    """Gracefully stringify LLM bullet items when a model returns a dict instead of a string."""
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        parts: list[str] = []
+        # Format Q&A-like dicts cleanly (e.g., LEARNING mode quiz items)
+        q = item.get("question") or item.get("q") or item.get("title") or item.get("point")
+        a = item.get("answer") or item.get("a") or item.get("explanation") or item.get("detail")
+        if q:
+            parts.append(str(q).strip())
+        if a:
+            parts.append(f"参考答案：{str(a).strip()}")
+        if parts:
+            return " — ".join(parts)
+        kv = [
+            f"{k}: {v}"
+            for k, v in item.items()
+            if k not in ("evidence_indexes", "evidence_index") and v not in (None, "", [])
+        ]
+        return " | ".join(kv) if kv else str(item)
+    return str(item).strip()
+
+
 class AnalysisResultPayload(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     summary: str = Field(default="", max_length=1000)
@@ -49,6 +73,39 @@ class AnalysisResultPayload(BaseModel):
     evidence: list[EvidenceItem] = Field(min_length=1)
     suggestions: list[str] = Field(default_factory=list)
     sections: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("suggestions", mode="before")
+    @classmethod
+    def _normalize_suggestions(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        if isinstance(value, list):
+            return [s for s in (_coerce_text_item(x) for x in value) if s]
+        return [_coerce_text_item(value)]
+
+    @field_validator("sections", mode="before")
+    @classmethod
+    def _normalize_sections(cls, value: Any) -> dict[str, list[str]]:
+        if not isinstance(value, dict):
+            return {}
+        normalized: dict[str, list[str]] = {}
+        for key, raw_items in value.items():
+            k = str(key).strip()
+            if not k:
+                continue
+            if isinstance(raw_items, str):
+                items = [raw_items.strip()] if raw_items.strip() else []
+            elif isinstance(raw_items, list):
+                items = [s for s in (_coerce_text_item(x) for x in raw_items) if s]
+            elif raw_items is not None:
+                text_item = _coerce_text_item(raw_items)
+                items = [text_item] if text_item else []
+            else:
+                items = []
+            normalized[k] = items
+        return normalized
 
 
 class AgentPlan(BaseModel):

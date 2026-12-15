@@ -142,3 +142,26 @@ def test_verifier_marks_unrelated_claim_as_unverified() -> None:
     assert report.passed is False
     assert report.unverified_claims == 1
     assert report.assessments[0].status == "UNVERIFIED"
+
+
+def test_analysis_payload_coerces_dict_quiz_items_to_strings() -> None:
+    payload = AnalysisResultPayload.model_validate(
+        {
+            "title": "二分查找学习笔记",
+            "conclusions": [{"claim": "闭区间需要写 left <= right", "evidence_indexes": [0]}],
+            "evidence": [{"timestamp_ms": 10000, "source": "ASR", "quote": "闭区间"}],
+            "sections": {
+                "quiz": [
+                    {
+                        "question": "闭区间二分循环条件是什么？",
+                        "answer": "left <= right",
+                        "evidence_indexes": [0],
+                    }
+                ]
+            },
+        }
+    )
+    assert len(payload.sections["quiz"]) == 1
+    assert "闭区间二分循环条件是什么？" in payload.sections["quiz"][0]
+    assert "left <= right" in payload.sections["quiz"][0]
+

@@ -49,9 +49,10 @@ _EXECUTOR_CONTRACT = """OUTPUT CONTRACT:
         "quote": "verbatim quote from that segment"
       }
     ],
-    "suggestions": ["actionable next step"],
-    "sections": {}
+    "suggestions": ["plain string actionable next step"],
+    "sections": {"section_key": ["plain string bullet 1", "plain string bullet 2"]}
   }
+- Every item in suggestions[] and sections.<key>[] MUST be a plain string (not a JSON object).
 - Every evidence.timestamp_ms MUST fall inside the [start_ms, end_ms) window of the cited segment.
 - Every evidence.quote MUST be a verbatim excerpt from that segment's ASR or OCR text.
 - Every conclusion MUST reference at least one valid 0-based index in evidence[].
