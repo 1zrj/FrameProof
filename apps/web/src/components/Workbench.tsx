@@ -179,22 +179,23 @@ export function Workbench() {
     }
   }
 
-  const handleStartTask = useCallback(
-    async (media: MediaOut, goal: string, mode: AnalysisMode) => {
-      // Cancel any existing stream for this media before starting new one
+  const attachJobStream = useCallback(
+    (
+      media: MediaOut,
+      job: {
+        status: string;
+        stage: string;
+        plan_json?: ActiveTaskState["plan"];
+        result_json?: { markdown?: string } | null;
+        evaluation_json?: ActiveTaskState["evaluation"];
+        trace_json?: ActiveTaskState["trace"];
+        error_message?: string | null;
+      },
+      goal: string,
+      mode: AnalysisMode,
+      routeReason?: string,
+    ) => {
       sseStreamsRef.current.get(media.id)?.abort();
-
-      let job;
-      try {
-        job = await api.createAnalysisJob(media.id, goal, mode);
-      } catch (err) {
-        // HTTP 409 means an identical task is already running — attach to its SSE!
-        if (err instanceof ApiError && err.status === 409) {
-          job = await api.getAnalysisStatus(media.id, goal, mode);
-        } else {
-          throw err;
-        }
-      }
 
       const initialMarkdown = job.result_json?.markdown ?? null;
       setTasksByMedia((prev) => ({
@@ -203,10 +204,12 @@ export function Workbench() {
           mediaId: media.id,
           goal,
           mode,
+          routeReason,
           status: job.status,
           stage: job.stage,
           message: initialMarkdown ? "已命中缓存分析结果" : "任务已入队，等待执行…",
           reconnectingAttempt: 0,
+          plan: job.plan_json ?? null,
           resultMarkdown: initialMarkdown,
           evaluation: job.evaluation_json ?? null,
           trace: job.trace_json ?? null,
@@ -236,10 +239,12 @@ export function Workbench() {
                 mediaId: media.id,
                 goal,
                 mode,
+                routeReason: cur?.routeReason ?? routeReason,
                 status: ev.status,
                 stage: ev.stage,
                 message: ev.message,
                 reconnectingAttempt: 0,
+                plan: ev.plan ?? cur?.plan ?? null,
                 resultMarkdown: ev.result_markdown ?? cur?.resultMarkdown ?? null,
                 evaluation: ev.evaluation ?? cur?.evaluation ?? null,
                 trace: ev.trace ?? cur?.trace ?? null,
@@ -273,6 +278,37 @@ export function Workbench() {
       });
     },
     [],
+  );
+
+  const handleStartTask = useCallback(
+    async (media: MediaOut, goal: string, mode: AnalysisMode, routeReason?: string) => {
+      let job;
+      try {
+        job = await api.createAnalysisJob(media.id, goal, mode);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          job = await api.getAnalysisStatus(media.id, goal, mode);
+        } else {
+          throw err;
+        }
+      }
+      attachJobStream(media, job, goal, mode, routeReason);
+    },
+    [attachJobStream],
+  );
+
+  const handleRevisePlan = useCallback(
+    async (
+      media: MediaOut,
+      goal: string,
+      mode: AnalysisMode,
+      tasks: string[],
+      comment: string,
+    ) => {
+      const job = await api.revisePlan(media.id, goal, mode, tasks, comment);
+      attachJobStream(media, job, goal, mode);
+    },
+    [attachJobStream],
   );
 
   const runningTasksCount = Object.values(tasksByMedia).filter(
@@ -484,6 +520,7 @@ export function Workbench() {
         activeTask={selectedMedia ? tasksByMedia[selectedMedia.id] ?? null : null}
         onClose={() => setSelectedMedia(null)}
         onStartTask={handleStartTask}
+        onRevisePlan={handleRevisePlan}
         onResetTaskView={(mediaId) => {
           setTasksByMedia((prev) => {
             const next = { ...prev };

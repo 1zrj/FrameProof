@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Sequence
+from typing import Any
 
 import pytest
 from httpx import AsyncClient
@@ -12,12 +14,16 @@ from frameproof_api.db import get_session_factory
 from frameproof_api.models.analysis import AnalysisJob
 from frameproof_api.models.media import VideoSegment
 from frameproof_api.schemas.analysis import (
+    AgentPlan,
     AnalysisMode,
     AnalysisResultPayload,
     ConclusionItem,
+    CriticFeedback,
     EvidenceItem,
+    RouteModeResponse,
 )
 from frameproof_api.services.agent import LlmCallResult
+from frameproof_api.services.agent.llm import SearchEvidenceFn
 from frameproof_api.services.events import stream_job_events
 from frameproof_api.services.jobs import AnalysisWorker, redact_secrets
 
@@ -62,7 +68,40 @@ async def _setup_media_with_segments(
     return headers, media_id
 
 
-class _FakeGroundedLlm:
+class _BaseFakeLlm:
+    async def route_mode(self, goal: str) -> RouteModeResponse:
+        return RouteModeResponse(mode="GENERAL", reason="fake")
+
+    async def plan_analysis(
+        self, *, goal: str, mode: AnalysisMode, context_text: str
+    ) -> tuple[AgentPlan, int]:
+        return AgentPlan(tasks=[f"分析: {goal}"], rationale="test"), 40
+
+    async def critique_analysis(
+        self,
+        *,
+        goal: str,
+        mode: AnalysisMode,
+        context_text: str,
+        plan: AgentPlan | None,
+        result: AnalysisResultPayload,
+    ) -> tuple[CriticFeedback, int]:
+        return CriticFeedback(passed=True, feedback="ok"), 30
+
+    async def follow_up_with_tools(
+        self,
+        *,
+        goal: str,
+        mode: AnalysisMode,
+        report_markdown: str,
+        history: Sequence[tuple[str, str]],
+        question: str,
+        search_fn: SearchEvidenceFn,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        return "fake answer", []
+
+
+class _FakeGroundedLlm(_BaseFakeLlm):
     def __init__(self) -> None:
         self.calls = 0
 
@@ -72,9 +111,21 @@ class _FakeGroundedLlm:
         goal: str,
         mode: AnalysisMode,
         context_text: str,
+        plan: AgentPlan | None = None,
+        previous_critique: CriticFeedback | None = None,
     ) -> LlmCallResult:
         self.calls += 1
         assert "二叉树前序遍历" in context_text
+        sections = (
+            {
+                "outline": ["二叉树遍历定义"],
+                "keypoints": ["前序遍历顺序为根左右"],
+                "quiz": ["前序遍历第一步访问哪个节点？"],
+                "pitfalls": ["不要把前序和中序混淆"],
+            }
+            if mode == "LEARNING"
+            else {}
+        )
         return LlmCallResult(
             payload=AnalysisResultPayload(
                 title=f"分析报告（{mode}）",
@@ -93,6 +144,7 @@ class _FakeGroundedLlm:
                     )
                 ],
                 suggestions=["动手实现递归和迭代两种写法"],
+                sections=sections,
             ),
             model="fake-deepseek",
             duration_ms=42,
@@ -108,18 +160,15 @@ async def test_enqueue_single_in_flight_worker_execution_and_cache(
     headers, media_id = await _setup_media_with_segments(client, "agent_u1", strong_password)
     req_body = {"media_id": str(media_id), "goal": "整理学习笔记", "mode": "LEARNING"}
 
-    # 1. Enqueue returns 202 Accepted
     r1 = await client.post("/api/analysis/jobs", headers=headers, json=req_body)
     assert r1.status_code == 202
     job_id = r1.json()["id"]
     assert r1.json()["status"] == "queued"
 
-    # 2. Duplicate active submission hits partial unique index -> 409 Conflict
     dup = await client.post("/api/analysis/jobs", headers=headers, json=req_body)
     assert dup.status_code == 409
     assert dup.json()["code"] == "JOB_ALREADY_ACTIVE"
 
-    # 3. Worker claims via SKIP LOCKED and completes with verified result
     llm = _FakeGroundedLlm()
     worker = AnalysisWorker(llm_client=llm)
     assert await worker.run_once() is True
@@ -138,7 +187,6 @@ async def test_enqueue_single_in_flight_worker_execution_and_cache(
     assert body["evaluation_json"]["passed"] is True
     assert "[00:15]" in body["result_json"]["markdown"]
 
-    # 4. Submitting same goal+mode again hits cache -> 200 OK with same job ID
     cached = await client.post("/api/analysis/jobs", headers=headers, json=req_body)
     assert cached.status_code == 200
     assert cached.json()["id"] == job_id
@@ -151,9 +199,15 @@ async def test_hallucination_warning_and_checkpoint_resume(
 ) -> None:
     headers, media_id = await _setup_media_with_segments(client, "agent_u2", strong_password)
 
-    class _HallucinatingLlm:
+    class _HallucinatingLlm(_BaseFakeLlm):
         async def generate_analysis(
-            self, *, goal: str, mode: AnalysisMode, context_text: str
+            self,
+            *,
+            goal: str,
+            mode: AnalysisMode,
+            context_text: str,
+            plan: AgentPlan | None = None,
+            previous_critique: CriticFeedback | None = None,
         ) -> LlmCallResult:
             return LlmCallResult(
                 payload=AnalysisResultPayload(
@@ -186,12 +240,17 @@ async def test_hallucination_warning_and_checkpoint_resume(
     assert by_id.json()["status"] == "completed_with_warnings"
     assert "核验提示" in by_id.json()["result_json"]["markdown"]
 
-    # Checkpoint resume: re-running execute_job when draft_json exists skips LLM call!
-    class _MustNotCallLlm:
+    # Checkpoint resume: when draft_json exists and max_rounds=1, skips LLM call
+    class _MustNotCallLlm(_BaseFakeLlm):
         async def generate_analysis(self, **_kw: object) -> LlmCallResult:
             raise AssertionError("LLM should be skipped when draft_json checkpoint exists")
 
-    resumed_worker = AnalysisWorker(llm_client=_MustNotCallLlm())
+    from frameproof_api.config import Settings
+
+    resumed_worker = AnalysisWorker(
+        llm_client=_MustNotCallLlm(),
+        settings=Settings(agent_max_rounds=1),
+    )
     resumed_job = await resumed_worker.execute_job(job_id)
     assert resumed_job.status == "completed_with_warnings"
 
@@ -203,7 +262,7 @@ async def test_transient_error_redacts_secret_and_requeues(
 ) -> None:
     headers, media_id = await _setup_media_with_segments(client, "agent_u3", strong_password)
 
-    class _FlakyLlm:
+    class _FlakyLlm(_BaseFakeLlm):
         async def generate_analysis(self, **_kw: object) -> LlmCallResult:
             raise RuntimeError("Upstream 503 with Bearer my-secret-token and sk-abcdefgh12345")
 
@@ -255,7 +314,7 @@ async def test_realtime_sse_over_pg_listen_notify(
                     events.append(json.loads(line.removeprefix("data: ")))
 
     consumer_task = asyncio.create_task(consume())
-    await asyncio.sleep(0.15)  # allow PG LISTEN to attach before worker runs
+    await asyncio.sleep(0.15)
 
     worker = AnalysisWorker(llm_client=_FakeGroundedLlm())
     assert await worker.run_once() is True
@@ -264,7 +323,7 @@ async def test_realtime_sse_over_pg_listen_notify(
     assert len(events) >= 2
     seqs = [int(e["sequence"]) for e in events]  # type: ignore[arg-type]
     assert seqs == sorted(seqs)
-    assert len(seqs) == len(set(seqs))  # strictly monotonic, no duplicates
+    assert len(seqs) == len(set(seqs))
     assert events[-1]["status"] == "completed"
     assert events[-1]["stage"] == "ANALYSIS_COMPLETED"
     assert "[00:15]" in str(events[-1]["result_markdown"])

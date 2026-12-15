@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -17,17 +18,22 @@ from frameproof_api.db import get_session_factory
 from frameproof_api.errors import AppError
 from frameproof_api.models.analysis import AnalysisJob
 from frameproof_api.models.media import MediaFile, VideoSegment
-from frameproof_api.schemas.analysis import AnalysisMode
+from frameproof_api.schemas.analysis import (
+    AgentPlan,
+    AnalysisMode,
+    AnalysisResultPayload,
+)
 from frameproof_api.services.agent import (
+    AgentLoopRunner,
     EvidenceVerifier,
     LlmClient,
     OpenAICompatibleLlmClient,
-    format_segments_for_prompt,
     render_analysis_markdown,
 )
 from frameproof_api.services.events import publish_job_event
 from frameproof_api.services.media import MediaService
 from frameproof_api.services.pipeline import VideoContextBuilder
+from frameproof_api.services.retrieval import EmbeddingClient, HybridRetrievalService
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +53,7 @@ def redact_secrets(message: str) -> str:
 
 
 class AnalysisJobService:
-    """Manages analysis job lifecycle: enqueue, single-in-flight fence, status lookup."""
+    """Manages analysis job lifecycle: enqueue, plan revision, single-in-flight fence, lookup."""
 
     def __init__(self, db: AsyncSession, settings: Settings | None = None) -> None:
         self.db = db
@@ -69,13 +75,13 @@ class AnalysisJobService:
         cleaned_goal = goal.strip()
         digest = compute_goal_digest(cleaned_goal, mode)
 
-        # Return latest completed job immediately if cached
+        # Return latest completed job (from ANALYSIS or REVISE) if cached
         cached = await self.db.scalar(
             select(AnalysisJob)
             .where(
                 AnalysisJob.media_id == media_id,
                 AnalysisJob.user_id == user_id,
-                AnalysisJob.job_type == "ANALYSIS",
+                AnalysisJob.job_type.in_(("ANALYSIS", "REVISE")),
                 AnalysisJob.goal_digest == digest,
                 AnalysisJob.status.in_(("completed", "completed_with_warnings")),
             )
@@ -113,6 +119,93 @@ class AnalysisJobService:
         await self.db.refresh(job)
         return job, False
 
+    async def revise_plan(
+        self,
+        *,
+        user_id: uuid.UUID,
+        media_id: uuid.UUID,
+        goal: str,
+        mode: AnalysisMode,
+        tasks: Sequence[str],
+        comment: str = "",
+    ) -> AnalysisJob:
+        """Stage a user-edited Planner task list and enqueue a fresh REVISE job.
+
+        Archives the latest successful `result_json` into `previous_result_json` so
+        a failed revision never destroys the prior report.
+        """
+        await MediaService(self.db, settings=self.settings).get_owned_media(user_id, media_id)
+        cleaned_tasks = [t.strip() for t in tasks if t.strip()][:5]
+        if not cleaned_tasks:
+            raise AppError(400, "INVALID_PLAN", "At least one non-empty plan task is required.")
+
+        cleaned_goal = goal.strip()
+        digest = compute_goal_digest(cleaned_goal, mode)
+
+        # Ensure no active ANALYSIS or REVISE job is already running for this (media, goal, mode)
+        active = await self.db.scalar(
+            select(AnalysisJob).where(
+                AnalysisJob.media_id == media_id,
+                AnalysisJob.user_id == user_id,
+                AnalysisJob.job_type.in_(("ANALYSIS", "REVISE")),
+                AnalysisJob.goal_digest == digest,
+                AnalysisJob.status.in_(("queued", "running")),
+            )
+        )
+        if active is not None:
+            raise AppError(
+                409,
+                "JOB_ALREADY_ACTIVE",
+                "An analysis or revision job is already running for this goal.",
+            )
+
+        prev_completed = await self.db.scalar(
+            select(AnalysisJob)
+            .where(
+                AnalysisJob.media_id == media_id,
+                AnalysisJob.user_id == user_id,
+                AnalysisJob.job_type.in_(("ANALYSIS", "REVISE")),
+                AnalysisJob.goal_digest == digest,
+                AnalysisJob.status.in_(("completed", "completed_with_warnings")),
+            )
+            .order_by(AnalysisJob.created_at.desc())
+            .limit(1)
+        )
+
+        plan = AgentPlan(
+            tasks=cleaned_tasks,
+            rationale=comment.strip() or "用户手动调整执行计划",
+        )
+        job = AnalysisJob(
+            user_id=user_id,
+            media_id=media_id,
+            job_type="REVISE",
+            mode=mode,
+            goal=cleaned_goal,
+            goal_digest=digest,
+            status="queued",
+            stage="REVISION_PENDING",
+            sequence=1,
+            plan_json=plan.model_dump(mode="json"),
+            previous_result_json=prev_completed.result_json if prev_completed else None,
+            max_attempts=3,
+        )
+        self.db.add(job)
+        try:
+            await self.db.flush()
+            await publish_job_event(self.db, job)
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise AppError(
+                409,
+                "JOB_ALREADY_ACTIVE",
+                "A revision job is already in progress for this goal.",
+            ) from exc
+
+        await self.db.refresh(job)
+        return job
+
     async def get_latest_job(
         self,
         *,
@@ -128,7 +221,7 @@ class AnalysisJobService:
             .where(
                 AnalysisJob.media_id == media_id,
                 AnalysisJob.user_id == user_id,
-                AnalysisJob.job_type == "ANALYSIS",
+                AnalysisJob.job_type.in_(("ANALYSIS", "REVISE")),
                 AnalysisJob.goal_digest == digest,
             )
             .order_by(AnalysisJob.created_at.desc())
@@ -148,17 +241,19 @@ class AnalysisJobService:
 
 
 class AnalysisWorker:
-    """Async PostgreSQL SKIP LOCKED job runner executing VideoContext -> LLM -> EvidenceVerifier."""
+    """Async PostgreSQL SKIP LOCKED runner for VideoContext -> Retrieval -> 2-Round AgentLoop."""
 
     def __init__(
         self,
         *,
         llm_client: LlmClient | None = None,
+        embedder: EmbeddingClient | None = None,
         verifier: EvidenceVerifier | None = None,
         settings: Settings | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.llm_client: LlmClient = llm_client or OpenAICompatibleLlmClient(self.settings)
+        self.embedder = embedder
         self.verifier: EvidenceVerifier = verifier or EvidenceVerifier()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -248,53 +343,93 @@ class AnalysisWorker:
                 # Stage 1: VideoContext (load existing segments or build via dual-branch pipeline)
                 await self._advance_stage(db, job, "VIDEO_CONTEXT")
                 t0 = time.perf_counter()
-                segments = await self._ensure_segments(db, media)
+                all_segments = await self._ensure_segments(db, media)
                 stage_durations["VIDEO_CONTEXT"] = int((time.perf_counter() - t0) * 1000)
                 await self._advance_stage(db, job, "CONTEXT_COMPLETED")
 
-                # Stage 2: Executor (structured LLM generation, skip if draft checkpoint exists)
-                if job.draft_json is None:
-                    await self._advance_stage(db, job, "EXECUTOR_STARTED")
-                    context_text = format_segments_for_prompt(segments)
-                    llm_res = await self.llm_client.generate_analysis(
+                # Stage 2: Long-video 5-minute chunking & pgvector hybrid retrieval
+                await self._advance_stage(db, job, "RETRIEVAL")
+                t_ret = time.perf_counter()
+                retrieval = HybridRetrievalService(
+                    db,
+                    embedder=self.embedder,
+                    settings=self.settings,
+                )
+                selected_segments = await retrieval.select_segments_for_goal(
+                    media.id,
+                    all_segments,
+                    job.goal,
+                )
+                stage_durations["RETRIEVAL"] = int((time.perf_counter() - t_ret) * 1000)
+
+                # Stage 3: Bounded 2-round Planner -> Executor -> Critic AgentLoop
+                existing_plan = (
+                    AgentPlan.model_validate(job.plan_json) if job.plan_json else None
+                )
+                existing_draft = (
+                    AnalysisResultPayload.model_validate(job.draft_json)
+                    if job.draft_json
+                    else None
+                )
+
+                async def on_stage(stage: str, extra: dict[str, object] | None) -> None:
+                    if extra:
+                        if "plan" in extra and isinstance(extra["plan"], dict):
+                            job.plan_json = extra["plan"]
+                        if "draft" in extra and isinstance(extra["draft"], dict):
+                            job.draft_json = extra["draft"]
+                        if "critique" in extra and isinstance(extra["critique"], dict):
+                            job.critique_json = extra["critique"]
+                    await self._advance_stage(db, job, stage)
+
+                async def on_refine(
+                    prior: Sequence[VideoSegment],
+                    req_ts: Sequence[int],
+                    missing: Sequence[str],
+                ) -> list[VideoSegment]:
+                    return await retrieval.refine_for_critique(
+                        media.id,
+                        all_segments,
+                        prior,
                         goal=job.goal,
-                        mode=job.mode,  # type: ignore[arg-type]
-                        context_text=context_text,
+                        required_timestamps=req_ts,
+                        missing_requirements=missing,
                     )
-                    stage_durations["EXECUTOR"] = llm_res.duration_ms
-                    job.draft_json = llm_res.payload.model_dump(mode="json")
-                    job.trace_json = {
-                        "model": llm_res.model,
-                        "estimated_tokens": llm_res.estimated_tokens,
-                        "json_retries": llm_res.json_retries,
-                        "stage_duration_ms": dict(stage_durations),
-                    }
-                    await self._advance_stage(db, job, "EXECUTOR_COMPLETED")
-                    payload = llm_res.payload
-                else:
-                    from frameproof_api.schemas.analysis import AnalysisResultPayload
 
-                    payload = AnalysisResultPayload.model_validate(job.draft_json)
+                runner = AgentLoopRunner(
+                    self.llm_client,
+                    verifier=self.verifier,
+                    settings=self.settings,
+                )
+                outcome = await runner.run(
+                    goal=job.goal,
+                    mode=job.mode,  # type: ignore[arg-type]
+                    initial_segments=selected_segments,
+                    all_segments=all_segments,
+                    existing_plan=existing_plan,
+                    existing_draft=existing_draft,
+                    on_stage=on_stage,
+                    on_refine=on_refine,
+                )
 
-                # Stage 3: Deterministic Evidence Verification (anti-hallucination gate)
-                await self._advance_stage(db, job, "CRITIC_STARTED")
-                t_ver = time.perf_counter()
-                report = self.verifier.verify(payload, segments)
-                stage_durations["CRITIC"] = int((time.perf_counter() - t_ver) * 1000)
-
-                markdown = render_analysis_markdown(payload, report)
-                job.evaluation_json = report.model_dump(mode="json")
+                markdown = render_analysis_markdown(outcome.result, outcome.verification)
+                job.plan_json = outcome.plan.model_dump(mode="json")
+                job.critique_json = outcome.critique.model_dump(mode="json")
+                job.evaluation_json = outcome.verification.model_dump(mode="json")
                 job.result_json = {
-                    "structured": payload.model_dump(mode="json"),
+                    "structured": outcome.result.model_dump(mode="json"),
                     "markdown": markdown,
                 }
-                trace = dict(job.trace_json or {})
-                merged_durations = dict(trace.get("stage_duration_ms", {}))
-                merged_durations.update(stage_durations)
-                trace["stage_duration_ms"] = merged_durations
-                job.trace_json = trace
+                stage_durations.update(outcome.stage_duration_ms)
+                job.trace_json = {
+                    "model": outcome.model,
+                    "rounds": outcome.rounds_executed,
+                    "estimated_tokens": outcome.estimated_tokens,
+                    "json_retries": outcome.json_retries,
+                    "stage_duration_ms": stage_durations,
+                }
 
-                if report.passed:
+                if outcome.critique.passed and outcome.verification.passed:
                     job.status = "completed"
                     job.stage = "ANALYSIS_COMPLETED"
                 else:

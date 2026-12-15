@@ -1,4 +1,5 @@
 export type AnalysisMode = "GENERAL" | "LEARNING" | "REVIEW" | "CREATION";
+export type ModeSelection = "AUTO" | AnalysisMode;
 
 export type JobStatus =
   | "queued"
@@ -50,6 +51,16 @@ export interface PlaybackUrlOut {
   expires_at: string;
 }
 
+export interface AgentPlan {
+  tasks: string[];
+  rationale?: string;
+}
+
+export interface RouteModeResponse {
+  mode: AnalysisMode;
+  reason: string;
+}
+
 export interface VerificationReport {
   passed: boolean;
   citation_match_rate: number;
@@ -63,6 +74,7 @@ export interface VerificationReport {
 
 export interface AnalysisTrace {
   model?: string;
+  rounds?: number;
   estimated_tokens?: number;
   json_retries?: number;
   stage_duration_ms?: Record<string, number>;
@@ -78,8 +90,12 @@ export interface AnalysisJobOut {
   stage: string;
   sequence: number;
   attempts: number;
-  plan_json?: Record<string, unknown> | null;
+  plan_json?: AgentPlan | null;
   result_json?: {
+    markdown?: string;
+    structured?: Record<string, unknown>;
+  } | null;
+  previous_result_json?: {
     markdown?: string;
     structured?: Record<string, unknown>;
   } | null;
@@ -98,20 +114,54 @@ export interface TaskEventPayload {
   stage: string;
   sequence: number;
   message: string;
+  plan?: AgentPlan | null;
   result_markdown?: string | null;
   evaluation?: VerificationReport | null;
   trace?: AnalysisTrace | null;
   error_message?: string | null;
 }
 
-export const MODE_OPTIONS: Array<{ value: AnalysisMode; label: string; hint: string }> = [
+export interface EvidenceHitOut {
+  start_ms: number;
+  end_ms: number;
+  source: "ASR" | "OCR" | "ASR+OCR";
+  score: number;
+  snippet: string;
+}
+
+export interface EvidenceDetailOut {
+  start_ms: number;
+  end_ms: number;
+  transcript: string;
+  ocr_texts: string[];
+  evidence_frames: string[];
+}
+
+export interface FollowUpMessageOut {
+  id: string;
+  question: string;
+  answer: string;
+  citations_json: Array<Record<string, unknown>>;
+  created_at: string;
+}
+
+export interface FeedbackOut {
+  id: string;
+  media_id: string;
+  rating: -1 | 1;
+  comment: string;
+  created_at: string;
+}
+
+export const MODE_OPTIONS: Array<{ value: ModeSelection; label: string; hint: string }> = [
+  { value: "AUTO", label: "智能路由 (AUTO)", hint: "AI 根据你的目标自动选择最佳分析模式" },
   { value: "GENERAL", label: "通用分析", hint: "核心结论、时间戳证据与行动建议" },
   { value: "LEARNING", label: "学习复习", hint: "知识大纲、重点、自测题与易错点" },
   { value: "REVIEW", label: "内容审查", hint: "核查逻辑漏洞、夸大表述与存疑结论" },
   { value: "CREATION", label: "内容创作", hint: "提取爆点片段、标题钩子与口播脚本" },
 ];
 
-export const GOAL_PRESETS: Array<{ label: string; goal: string; mode: AnalysisMode }> = [
+export const GOAL_PRESETS: Array<{ label: string; goal: string; mode: ModeSelection }> = [
   {
     label: "学习笔记",
     mode: "LEARNING",

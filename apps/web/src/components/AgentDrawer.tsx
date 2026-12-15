@@ -4,12 +4,23 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
+  Edit3,
   Loader2,
+  MessageSquare,
+  Play,
+  Plus,
   RefreshCw,
+  Search,
+  Send,
   ShieldAlert,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
   X,
 } from "lucide-react";
 
@@ -18,8 +29,13 @@ import {
   GOAL_PRESETS,
   MODE_OPTIONS,
   TERMINAL_JOB_STATUSES,
+  type AgentPlan,
   type AnalysisMode,
+  type EvidenceDetailOut,
+  type EvidenceHitOut,
+  type FollowUpMessageOut,
   type MediaOut,
+  type ModeSelection,
   type TaskEventPayload,
 } from "@/lib/types";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -28,10 +44,12 @@ export interface ActiveTaskState {
   mediaId: string;
   goal: string;
   mode: AnalysisMode;
+  routeReason?: string;
   status: string;
   stage: string;
   message: string;
   reconnectingAttempt: number;
+  plan: AgentPlan | null;
   resultMarkdown: string | null;
   evaluation: TaskEventPayload["evaluation"];
   trace: TaskEventPayload["trace"];
@@ -43,34 +61,78 @@ interface AgentDrawerProps {
   media: MediaOut | null;
   activeTask: ActiveTaskState | null;
   onClose: () => void;
-  onStartTask: (media: MediaOut, goal: string, mode: AnalysisMode) => Promise<void>;
+  onStartTask: (
+    media: MediaOut,
+    goal: string,
+    mode: AnalysisMode,
+    routeReason?: string,
+  ) => Promise<void>;
+  onRevisePlan: (
+    media: MediaOut,
+    goal: string,
+    mode: AnalysisMode,
+    tasks: string[],
+    comment: string,
+  ) => Promise<void>;
   onResetTaskView: (mediaId: string) => void;
 }
 
 const STAGE_LABELS: Record<string, string> = {
   VIDEO_CONTEXT: "多模态解析",
-  EXECUTOR: "Agent 推理",
-  CRITIC: "确定性核验",
+  RETRIEVAL: "混合检索",
+  PLANNER: "规划",
+  EXECUTOR: "推理",
+  CRITIC: "核验",
 };
+
+function formatMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
 
 export function AgentDrawer({
   media,
   activeTask,
   onClose,
   onStartTask,
+  onRevisePlan,
   onResetTaskView,
 }: AgentDrawerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pendingSeekAbort = useRef<AbortController | null>(null);
+  const evidenceReqVer = useRef(0);
 
   const [playbackUrl, setPlaybackUrl] = useState<string | null>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
-  const [mode, setMode] = useState<AnalysisMode>("GENERAL");
+  const [modeSelection, setModeSelection] = useState<ModeSelection>("AUTO");
   const [goal, setGoal] = useState(GOAL_PRESETS[0].goal);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+
+  // Plan editor state
+  const [planOpen, setPlanOpen] = useState(false);
+  const [editingPlan, setEditingPlan] = useState(false);
+  const [draftTasks, setDraftTasks] = useState<string[]>([]);
+  const [reviseComment, setReviseComment] = useState("");
+  const [revising, setRevising] = useState(false);
+
+  // Evidence search & lazy detail state
+  const [evidenceQuery, setEvidenceQuery] = useState("");
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [evidenceHits, setEvidenceHits] = useState<EvidenceHitOut[] | null>(null);
+  const [expandedDetail, setExpandedDetail] = useState<Record<number, EvidenceDetailOut>>({});
+  const [loadingDetailMs, setLoadingDetailMs] = useState<number | null>(null);
+
+  // Follow-up Q&A & Feedback state
+  const [followUps, setFollowUps] = useState<FollowUpMessageOut[]>([]);
+  const [followUpInput, setFollowUpInput] = useState("");
+  const [followUpLoading, setFollowUpLoading] = useState(false);
+  const [followUpError, setFollowUpError] = useState<string | null>(null);
+  const [feedbackRating, setFeedbackRating] = useState<-1 | 1 | null>(null);
 
   // Load signed playback URL + restore saved draft when media changes
   useEffect(() => {
@@ -84,11 +146,21 @@ export function AgentDrawer({
     setPlaybackUrl(null);
     setPlaybackError(null);
     setFormError(null);
+    setEditingPlan(false);
+    setEvidenceQuery("");
+    setEvidenceHits(null);
+    setExpandedDetail({});
+    setFollowUps([]);
+    setFollowUpInput("");
+    setFollowUpError(null);
+    setFeedbackRating(null);
 
     const savedGoal = window.localStorage.getItem(`frameproof:goal:${media.id}`);
-    const savedMode = window.localStorage.getItem(`frameproof:mode:${media.id}`) as AnalysisMode | null;
+    const savedMode = window.localStorage.getItem(
+      `frameproof:mode:${media.id}`,
+    ) as ModeSelection | null;
     if (savedGoal) setGoal(savedGoal);
-    if (savedMode && MODE_OPTIONS.some((m) => m.value === savedMode)) setMode(savedMode);
+    if (savedMode && MODE_OPTIONS.some((m) => m.value === savedMode)) setModeSelection(savedMode);
 
     api
       .getPlaybackUrl(media.id)
@@ -107,27 +179,41 @@ export function AgentDrawer({
     };
   }, [media]);
 
+  // Load existing follow-up history when result is ready
+  useEffect(() => {
+    if (!media || !activeTask?.resultMarkdown) return;
+    let cancelled = false;
+    api
+      .listFollowUps(media.id, activeTask.goal, activeTask.mode)
+      .then((rows) => {
+        if (!cancelled) setFollowUps(rows);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [media, activeTask?.goal, activeTask?.mode, activeTask?.resultMarkdown]);
+
   // Persist draft edits per media
   useEffect(() => {
     if (!media) return;
     window.localStorage.setItem(`frameproof:goal:${media.id}`, goal);
-    window.localStorage.setItem(`frameproof:mode:${media.id}`, mode);
-  }, [media, goal, mode]);
+    window.localStorage.setItem(`frameproof:mode:${media.id}`, modeSelection);
+  }, [media, goal, modeSelection]);
 
-  // Live elapsed timer while task is running
   const isRunning = Boolean(activeTask && !TERMINAL_JOB_STATUSES.has(activeTask.status));
   useEffect(() => {
     if (!isRunning || !activeTask) {
       setElapsedSec(0);
       return;
     }
-    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000)));
+    const tick = () =>
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000)));
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [isRunning, activeTask]);
 
-  // Escape closes drawer without killing background SSE stream
   useEffect(() => {
     if (!media) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -175,7 +261,21 @@ export function AgentDrawer({
     setFormError(null);
     setSubmitting(true);
     try {
-      await onStartTask(media, trimmed, mode);
+      let resolvedMode: AnalysisMode;
+      let routeReason: string | undefined;
+      if (modeSelection === "AUTO") {
+        try {
+          const routed = await api.routeMode(trimmed);
+          resolvedMode = routed.mode;
+          routeReason = routed.reason;
+        } catch {
+          resolvedMode = "GENERAL";
+          routeReason = "自动路由不可用，回退通用模式";
+        }
+      } else {
+        resolvedMode = modeSelection;
+      }
+      await onStartTask(media, trimmed, resolvedMode, routeReason);
     } catch (err) {
       setFormError(err instanceof ApiError ? err.message : "提交分析失败");
     } finally {
@@ -183,16 +283,97 @@ export function AgentDrawer({
     }
   }
 
+  async function handleSubmitRevision() {
+    if (!media || !activeTask || revising) return;
+    const cleaned = draftTasks.map((t) => t.trim()).filter(Boolean).slice(0, 5);
+    if (cleaned.length === 0) return;
+    setRevising(true);
+    try {
+      await onRevisePlan(media, activeTask.goal, activeTask.mode, cleaned, reviseComment.trim());
+      setEditingPlan(false);
+      setReviseComment("");
+    } catch (err) {
+      setFormError(err instanceof ApiError ? err.message : "提交修订计划失败");
+    } finally {
+      setRevising(false);
+    }
+  }
+
+  async function handleSearchEvidence(e: React.FormEvent) {
+    e.preventDefault();
+    if (!media || !evidenceQuery.trim()) return;
+    const ver = ++evidenceReqVer.current;
+    setEvidenceLoading(true);
+    try {
+      const hits = await api.searchEvidence(media.id, evidenceQuery.trim(), 8);
+      if (ver === evidenceReqVer.current) setEvidenceHits(hits);
+    } catch {
+      if (ver === evidenceReqVer.current) setEvidenceHits([]);
+    } finally {
+      if (ver === evidenceReqVer.current) setEvidenceLoading(false);
+    }
+  }
+
+  async function handleFocusEvidence(hit: EvidenceHitOut) {
+    if (!media) return;
+    seekVideo(Math.floor(hit.start_ms / 1000));
+    if (expandedDetail[hit.start_ms]) return;
+    setLoadingDetailMs(hit.start_ms);
+    try {
+      const detail = await api.getEvidenceDetail(media.id, hit.start_ms);
+      setExpandedDetail((prev) => ({ ...prev, [hit.start_ms]: detail }));
+    } catch {
+      // keep card clickable even if detail fetch fails
+    } finally {
+      setLoadingDetailMs((cur) => (cur === hit.start_ms ? null : cur));
+    }
+  }
+
+  async function handleAskFollowUp(e?: React.FormEvent) {
+    e?.preventDefault();
+    if (!media || !activeTask || followUpLoading) return;
+    const q = followUpInput.trim();
+    if (!q) return;
+    setFollowUpError(null);
+    setFollowUpLoading(true);
+    try {
+      const msg = await api.askFollowUp(media.id, q, activeTask.goal, activeTask.mode);
+      setFollowUps((prev) => [...prev, msg]);
+      setFollowUpInput("");
+    } catch (err) {
+      setFollowUpError(err instanceof ApiError ? err.message : "追问失败，请稍后重试");
+    } finally {
+      setFollowUpLoading(false);
+    }
+  }
+
+  async function handleFeedback(rating: -1 | 1) {
+    if (!media || !activeTask) return;
+    setFeedbackRating(rating);
+    await api.submitFeedback(media.id, activeTask.goal, activeTask.mode, rating).catch(() => {});
+  }
+
+  function buildFullExportMarkdown(): string {
+    if (!activeTask?.resultMarkdown) return "";
+    if (followUps.length === 0) return activeTask.resultMarkdown;
+    const extras = followUps
+      .map((item) => `\n\n## 追问：${item.question}\n\n${item.answer}`)
+      .join("");
+    return `${activeTask.resultMarkdown}${extras}`;
+  }
+
   async function handleCopy() {
-    if (!activeTask?.resultMarkdown) return;
-    await navigator.clipboard.writeText(activeTask.resultMarkdown);
+    const full = buildFullExportMarkdown();
+    if (!full) return;
+    await navigator.clipboard.writeText(full);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   }
 
   function handleExportMarkdown() {
-    if (!media || !activeTask?.resultMarkdown) return;
-    const blob = new Blob([activeTask.resultMarkdown], { type: "text/markdown;charset=utf-8" });
+    const full = buildFullExportMarkdown();
+    if (!media || !full) return;
+    const blob = new Blob([full], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -223,6 +404,11 @@ export function AgentDrawer({
               <span className="font-mono text-xs font-medium tracking-wide text-accent uppercase">
                 Video Agent Workbench
               </span>
+              {activeTask?.routeReason && (
+                <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-muted">
+                  AUTO → {activeTask.mode}
+                </span>
+              )}
             </div>
             <h2 className="mt-0.5 truncate text-base font-semibold text-text">{media.filename}</h2>
           </div>
@@ -278,6 +464,17 @@ export function AgentDrawer({
                 </span>
               </div>
 
+              {activeTask.plan?.tasks?.length ? (
+                <div className="rounded-xl border border-border bg-surface p-3 text-xs">
+                  <div className="mb-1.5 font-medium text-text-muted">Planner 执行计划</div>
+                  <ol className="list-decimal space-y-1 pl-4 text-text/90">
+                    {activeTask.plan.tasks.map((task, idx) => (
+                      <li key={idx}>{task}</li>
+                    ))}
+                  </ol>
+                </div>
+              ) : null}
+
               {activeTask.reconnectingAttempt > 0 && (
                 <div className="rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
                   连接中断，正在自动指数退避重连（第 {activeTask.reconnectingAttempt} 次）…
@@ -290,7 +487,7 @@ export function AgentDrawer({
             </section>
           )}
 
-          {/* State 2: Completed Result + Diagnostics */}
+          {/* State 2: Completed Result + Diagnostics + Plan Editor + Evidence Search + Follow-Up */}
           {activeTask && activeTask.resultMarkdown && !isRunning && (
             <section className="space-y-4">
               {/* Toolbar */}
@@ -314,6 +511,12 @@ export function AgentDrawer({
                     </span>
                   )}
 
+                  {activeTask.trace?.rounds && (
+                    <span className="rounded-full bg-surface-2 px-2.5 py-1 font-mono text-text-muted">
+                      {activeTask.trace.rounds} 轮校验
+                    </span>
+                  )}
+
                   {activeTask.trace?.stage_duration_ms &&
                     Object.entries(activeTask.trace.stage_duration_ms).map(([k, ms]) => (
                       <span
@@ -328,18 +531,46 @@ export function AgentDrawer({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    onClick={() => void handleFeedback(1)}
+                    aria-label="赞"
+                    className={`rounded-lg border p-1.5 transition ${
+                      feedbackRating === 1
+                        ? "border-success bg-success/15 text-success"
+                        : "border-border text-text-muted hover:text-text"
+                    }`}
+                  >
+                    <ThumbsUp className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleFeedback(-1)}
+                    aria-label="踩"
+                    className={`rounded-lg border p-1.5 transition ${
+                      feedbackRating === -1
+                        ? "border-danger bg-danger/15 text-danger"
+                        : "border-border text-text-muted hover:text-text"
+                    }`}
+                  >
+                    <ThumbsDown className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => onResetTaskView(media.id)}
                     className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs text-text-muted transition hover:border-border-input hover:text-text"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    换目标重跑
+                    换目标
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleCopy()}
                     className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs text-text-muted transition hover:border-border-input hover:text-text"
                   >
-                    {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copied ? (
+                      <Check className="h-3.5 w-3.5 text-success" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
                     {copied ? "已复制" : "复制"}
                   </button>
                   <button
@@ -353,16 +584,270 @@ export function AgentDrawer({
                 </div>
               </div>
 
+              {/* Collapsible Planner Inspector & Interactive Plan Editor */}
+              {activeTask.plan?.tasks?.length ? (
+                <div className="rounded-xl border border-border bg-bg">
+                  <button
+                    type="button"
+                    onClick={() => setPlanOpen((v) => !v)}
+                    className="flex w-full items-center justify-between px-4 py-2.5 text-xs font-medium text-text-muted hover:text-text"
+                  >
+                    <span>分析计划（{activeTask.plan.tasks.length} 步）</span>
+                    {planOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                  </button>
+
+                  {planOpen && (
+                    <div className="space-y-3 border-t border-border p-4 text-xs">
+                      {!editingPlan ? (
+                        <>
+                          <ol className="list-decimal space-y-1.5 pl-4 text-text/90">
+                            {activeTask.plan.tasks.map((t, idx) => (
+                              <li key={idx}>{t}</li>
+                            ))}
+                          </ol>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDraftTasks([...(activeTask.plan?.tasks ?? [])]);
+                              setEditingPlan(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs text-accent transition hover:border-accent"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            调整计划并重跑
+                          </button>
+                        </>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {draftTasks.map((t, idx) => (
+                            <div key={idx} className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={t}
+                                maxLength={200}
+                                onChange={(e) => {
+                                  const next = [...draftTasks];
+                                  next[idx] = e.target.value;
+                                  setDraftTasks(next);
+                                }}
+                                className="flex-1 rounded-lg border border-border-input bg-surface px-2.5 py-1.5 text-xs text-text"
+                              />
+                              {draftTasks.length > 1 && (
+                                <button
+                                  type="button"
+                                  aria-label="删除步骤"
+                                  onClick={() =>
+                                    setDraftTasks(draftTasks.filter((_, i) => i !== idx))
+                                  }
+                                  className="rounded-lg p-1.5 text-text-muted hover:text-danger"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                          {draftTasks.length < 5 && (
+                            <button
+                              type="button"
+                              onClick={() => setDraftTasks([...draftTasks, ""])}
+                              className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              新增步骤（最多 5 条）
+                            </button>
+                          )}
+                          <input
+                            type="text"
+                            value={reviseComment}
+                            onChange={(e) => setReviseComment(e.target.value)}
+                            placeholder="补充说明（可选，例如：重点展开代码实现）"
+                            className="w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-text"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={revising}
+                              onClick={() => void handleSubmitRevision()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent disabled:opacity-60"
+                            >
+                              {revising && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                              提交修订重跑
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingPlan(false)}
+                              className="rounded-lg border border-border px-3 py-1.5 text-xs text-text-muted"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+
               {/* Safe Markdown Result with Clickable Timestamps */}
               <div className="rounded-2xl border border-border bg-bg p-5">
                 <SafeMarkdown markdown={activeTask.resultMarkdown} onSeek={seekVideo} />
               </div>
+
+              {/* Interactive Evidence Search Cards + Lazy Detail Expansion */}
+              <div className="space-y-3 rounded-2xl border border-border bg-bg p-4">
+                <form onSubmit={handleSearchEvidence} className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
+                    <input
+                      type="search"
+                      value={evidenceQuery}
+                      onChange={(e) => {
+                        evidenceReqVer.current += 1;
+                        setEvidenceQuery(e.target.value);
+                      }}
+                      placeholder="在当前视频中混合检索原始语音 / 画面证据…"
+                      className="w-full rounded-xl border border-border-input bg-surface py-2 pr-3 pl-8 text-xs text-text placeholder:text-text-muted/60 focus:border-accent"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={evidenceLoading || !evidenceQuery.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-accent/40 bg-accent/10 px-3.5 py-2 text-xs font-medium text-accent transition hover:bg-accent hover:text-on-accent disabled:opacity-50"
+                  >
+                    {evidenceLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
+                    检索证据
+                  </button>
+                </form>
+
+                {evidenceHits !== null && (
+                  <div className="space-y-2">
+                    {evidenceHits.length === 0 ? (
+                      <p className="text-xs text-text-muted">未找到匹配的原始证据片段。</p>
+                    ) : (
+                      evidenceHits.map((hit) => {
+                        const detail = expandedDetail[hit.start_ms];
+                        return (
+                          <div
+                            key={hit.start_ms}
+                            className="rounded-xl border border-border bg-surface p-3 transition hover:border-border-input"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => void handleFocusEvidence(hit)}
+                              className="flex w-full items-start justify-between gap-2 text-left"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="inline-flex items-center gap-1 rounded bg-accent-secondary/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent-secondary">
+                                    <Play className="h-2.5 w-2.5 fill-current" />
+                                    {formatMs(hit.start_ms)}
+                                  </span>
+                                  <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-muted">
+                                    {hit.source}
+                                  </span>
+                                </div>
+                                <p className="text-xs leading-relaxed text-text/90">{hit.snippet}</p>
+                              </div>
+                              {loadingDetailMs === hit.start_ms && (
+                                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                              )}
+                            </button>
+
+                            {detail && (
+                              <div className="mt-2.5 space-y-1.5 border-t border-border pt-2.5 text-xs text-text-muted">
+                                {detail.transcript && (
+                                  <p>
+                                    <span className="font-mono text-text">ASR: </span>
+                                    {detail.transcript}
+                                  </p>
+                                )}
+                                {detail.ocr_texts.length > 0 && (
+                                  <p>
+                                    <span className="font-mono text-text">OCR: </span>
+                                    {detail.ocr_texts.join(" | ")}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Multi-Turn Follow-Up Q&A Section */}
+              <div className="space-y-3 rounded-2xl border border-border bg-bg p-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-text">
+                  <MessageSquare className="h-4 w-4 text-accent" />
+                  围绕当前视频继续追问（支持 searchEvidence 工具检索）
+                </div>
+
+                {followUps.length > 0 && (
+                  <div className="space-y-3">
+                    {followUps.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className="space-y-2 rounded-xl border border-border bg-surface p-3.5"
+                      >
+                        <p className="text-xs font-semibold text-accent">Q: {msg.question}</p>
+                        <SafeMarkdown markdown={msg.answer} onSeek={seekVideo} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {followUpError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger"
+                  >
+                    {followUpError}
+                  </div>
+                )}
+
+                <form onSubmit={handleAskFollowUp} className="flex items-end gap-2">
+                  <textarea
+                    rows={2}
+                    maxLength={500}
+                    value={followUpInput}
+                    onChange={(e) => setFollowUpInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        void handleAskFollowUp();
+                      }
+                    }}
+                    placeholder="例如：第 6 分钟提到的索引语法具体是怎么写的？（Ctrl/⌘ + Enter 发送）"
+                    className="flex-1 rounded-xl border border-border-input bg-surface p-2.5 text-xs text-text placeholder:text-text-muted/60 focus:border-accent"
+                  />
+                  <button
+                    type="submit"
+                    disabled={followUpLoading || !followUpInput.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2.5 text-xs font-semibold text-on-accent transition hover:brightness-110 disabled:opacity-50"
+                  >
+                    {followUpLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                    追问
+                  </button>
+                </form>
+              </div>
             </section>
           )}
 
-          {/* State 3: Goal Composer (shown when no result or failed) */}
+          {/* State 3: Goal Composer */}
           {(!activeTask || (!isRunning && !activeTask.resultMarkdown)) && (
-            <form onSubmit={handleStart} className="space-y-4 rounded-2xl border border-border bg-bg p-5">
+            <form
+              onSubmit={handleStart}
+              className="space-y-4 rounded-2xl border border-border bg-bg p-5"
+            >
               {activeTask?.errorMessage && (
                 <div
                   role="alert"
@@ -374,21 +859,25 @@ export function AgentDrawer({
 
               <div>
                 <span className="mb-2 block text-xs font-medium text-text-muted">分析模式</span>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {MODE_OPTIONS.map((opt) => {
-                    const active = mode === opt.value;
+                    const active = modeSelection === opt.value;
                     return (
                       <button
                         key={opt.value}
                         type="button"
-                        onClick={() => setMode(opt.value)}
+                        onClick={() => setModeSelection(opt.value)}
                         className={`rounded-xl border p-3 text-left transition ${
+                          opt.value === "AUTO" ? "sm:col-span-2" : ""
+                        } ${
                           active
                             ? "border-accent bg-accent/10"
                             : "border-border bg-surface hover:border-border-input"
                         }`}
                       >
-                        <div className={`text-sm font-semibold ${active ? "text-accent" : "text-text"}`}>
+                        <div
+                          className={`text-sm font-semibold ${active ? "text-accent" : "text-text"}`}
+                        >
                           {opt.label}
                         </div>
                         <div className="mt-0.5 text-xs text-text-muted">{opt.hint}</div>
@@ -409,7 +898,7 @@ export function AgentDrawer({
                         key={preset.label}
                         type="button"
                         onClick={() => {
-                          setMode(preset.mode);
+                          setModeSelection(preset.mode);
                           setGoal(preset.goal);
                         }}
                         className="rounded-md border border-border bg-surface px-2 py-0.5 text-xs text-text-muted transition hover:border-accent hover:text-accent"

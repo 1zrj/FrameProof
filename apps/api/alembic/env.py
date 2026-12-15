@@ -13,6 +13,7 @@ from frameproof_api.db import Base
 from frameproof_api.models import analysis as _analysis_models  # noqa: F401
 from frameproof_api.models import auth as _auth_models  # noqa: F401
 from frameproof_api.models import media as _media_models  # noqa: F401
+from frameproof_api.models import rag as _rag_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

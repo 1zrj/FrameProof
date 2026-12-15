@@ -45,14 +45,18 @@ class Settings(BaseSettings):
     asr_model: str = "TeleAI/TeleSpeechASR"
     asr_timeout_seconds: int = 180
 
-    # OpenAI-compatible LLM & Agent (Step 3)
+    # OpenAI-compatible LLM & Agent (Step 3 & Step 5)
     llm_base_url: str = "https://api.siliconflow.cn/v1"
     llm_api_key: str = ""
     llm_model: str = "deepseek-ai/DeepSeek-V3.2"
+    embedding_model: str = "BAAI/bge-m3"
+    embedding_dim: int = 1024
     llm_timeout_seconds: int = 180
     agent_max_rounds: int = 2
     agent_max_duration_seconds: int = 180
     agent_max_estimated_tokens: int = 50000
+    ai_rate_limit_user_per_min: int = 10
+    ai_rate_limit_global_per_min: int = 60
     worker_enabled: bool = True
     worker_poll_interval_seconds: float = 1.0
     sse_heartbeat_seconds: float = 15.0

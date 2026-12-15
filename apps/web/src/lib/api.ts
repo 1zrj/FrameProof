@@ -2,9 +2,14 @@ import type {
   AnalysisJobOut,
   AnalysisMode,
   AuthResponse,
+  EvidenceDetailOut,
+  EvidenceHitOut,
+  FeedbackOut,
+  FollowUpMessageOut,
   MediaListResponse,
   MediaOut,
   PlaybackUrlOut,
+  RouteModeResponse,
   UserOut,
 } from "./types";
 
@@ -150,7 +155,6 @@ export const api = {
   },
 
   uploadMedia(file: File, onProgress?: (pct: number) => void, signal?: AbortSignal): Promise<MediaOut> {
-    // Use XHR for real upload progress events while keeping Bearer auth
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/media/upload");
@@ -216,6 +220,14 @@ export const api = {
     return requestJson<void>(`/api/media/${mediaId}`, { method: "DELETE" });
   },
 
+  routeMode(goal: string): Promise<RouteModeResponse> {
+    return requestJson<RouteModeResponse>("/api/analysis/route", {
+      method: "POST",
+      body: JSON.stringify({ goal }),
+      timeoutMs: 10_000,
+    });
+  },
+
   createAnalysisJob(mediaId: string, goal: string, mode: AnalysisMode): Promise<AnalysisJobOut> {
     return requestJson<AnalysisJobOut>("/api/analysis/jobs", {
       method: "POST",
@@ -223,8 +235,62 @@ export const api = {
     });
   },
 
+  revisePlan(
+    mediaId: string,
+    goal: string,
+    mode: AnalysisMode,
+    tasks: string[],
+    comment = "",
+  ): Promise<AnalysisJobOut> {
+    return requestJson<AnalysisJobOut>("/api/analysis/jobs/revise", {
+      method: "POST",
+      body: JSON.stringify({ media_id: mediaId, goal, mode, tasks, comment }),
+    });
+  },
+
   getAnalysisStatus(mediaId: string, goal: string, mode: AnalysisMode): Promise<AnalysisJobOut> {
     const sp = new URLSearchParams({ media_id: mediaId, goal, mode });
     return requestJson<AnalysisJobOut>(`/api/analysis/jobs/status?${sp.toString()}`);
+  },
+
+  searchEvidence(mediaId: string, query: string, limit = 8): Promise<EvidenceHitOut[]> {
+    const sp = new URLSearchParams({ media_id: mediaId, query, limit: String(limit) });
+    return requestJson<EvidenceHitOut[]>(`/api/analysis/evidence/search?${sp.toString()}`);
+  },
+
+  getEvidenceDetail(mediaId: string, startMs: number): Promise<EvidenceDetailOut> {
+    const sp = new URLSearchParams({ media_id: mediaId, start_ms: String(startMs) });
+    return requestJson<EvidenceDetailOut>(`/api/analysis/evidence/detail?${sp.toString()}`);
+  },
+
+  askFollowUp(
+    mediaId: string,
+    question: string,
+    goal: string,
+    mode: AnalysisMode,
+  ): Promise<FollowUpMessageOut> {
+    return requestJson<FollowUpMessageOut>("/api/analysis/follow-up", {
+      method: "POST",
+      body: JSON.stringify({ media_id: mediaId, question, goal, mode }),
+      timeoutMs: 120_000,
+    });
+  },
+
+  listFollowUps(mediaId: string, goal: string, mode: AnalysisMode): Promise<FollowUpMessageOut[]> {
+    const sp = new URLSearchParams({ media_id: mediaId, goal, mode });
+    return requestJson<FollowUpMessageOut[]>(`/api/analysis/follow-up?${sp.toString()}`);
+  },
+
+  submitFeedback(
+    mediaId: string,
+    goal: string,
+    mode: AnalysisMode,
+    rating: -1 | 1,
+    comment = "",
+  ): Promise<FeedbackOut> {
+    return requestJson<FeedbackOut>("/api/analysis/feedback", {
+      method: "POST",
+      body: JSON.stringify({ media_id: mediaId, goal, mode, rating, comment }),
+    });
   },
 };

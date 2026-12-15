@@ -11,6 +11,7 @@ from sqlalchemy import text
 from frameproof_api.config import get_settings
 from frameproof_api.db import dispose_db, get_engine
 from frameproof_api.main import create_app
+from frameproof_api.services.ratelimit import get_ai_rate_limiter
 
 
 @pytest_asyncio.fixture(scope="session", autouse=True)
@@ -27,15 +28,18 @@ async def _clean_database(
     monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setenv("WORKER_ENABLED", "false")
     get_settings.cache_clear()
+    get_ai_rate_limiter().reset()
 
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE TABLE analysis_jobs, video_segments, media_files, sessions, users CASCADE"
+                "TRUNCATE TABLE agent_feedback, follow_up_messages, video_chunks, "
+                "analysis_jobs, video_segments, media_files, sessions, users CASCADE"
             )
         )
     yield
+    get_ai_rate_limiter().reset()
     get_settings.cache_clear()
 
 
