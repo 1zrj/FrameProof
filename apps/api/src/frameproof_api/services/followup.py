@@ -14,7 +14,11 @@ from frameproof_api.schemas.analysis import AnalysisMode, EvidenceHitOut
 from frameproof_api.services.agent import LlmClient, OpenAICompatibleLlmClient
 from frameproof_api.services.jobs import compute_goal_digest
 from frameproof_api.services.media import MediaService
-from frameproof_api.services.retrieval import EmbeddingClient, HybridRetrievalService
+from frameproof_api.services.retrieval import (
+    EmbeddingClient,
+    HybridRetrievalService,
+    RetrievalModel,
+)
 
 
 class FollowUpService:
@@ -93,6 +97,7 @@ class FollowUpService:
         retrieval = HybridRetrievalService(
             self.db,
             embedder=self.embedder,
+            model=self.llm_client if isinstance(self.llm_client, RetrievalModel) else None,
             settings=self.settings,
         )
 

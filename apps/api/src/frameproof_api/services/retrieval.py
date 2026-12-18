@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
 import uuid
+from collections import defaultdict
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from openai import AsyncOpenAI
 from sqlalchemy import select
@@ -18,6 +20,8 @@ from frameproof_api.models.media import VideoSegment
 from frameproof_api.models.rag import VideoChunk
 from frameproof_api.schemas.analysis import EvidenceDetailOut, EvidenceHitOut, EvidenceSource
 from frameproof_api.schemas.video_index import IndexNode, VideoIndex
+from frameproof_api.services.agent.llm import OpenAICompatibleLlmClient
+from frameproof_api.services.ranking import CandidatePool, diversify, query_variants
 from frameproof_api.services.video_index import CHUNK_WINDOW_MS, IndexBuilder, estimate_tokens
 
 logger = logging.getLogger(__name__)
@@ -27,6 +31,17 @@ TOP_K_CHUNKS = 3
 
 _EN_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+@runtime_checkable
+class RetrievalModel(Protocol):
+    async def rewrite_queries(self, query: str, count: int) -> tuple[list[str], int]: ...
+
+    async def rerank_evidence(
+        self,
+        query: str,
+        excerpts: Sequence[str],
+    ) -> tuple[list[int], int]: ...
 
 
 class EmbeddingClient(Protocol):
@@ -54,7 +69,7 @@ class OpenAIEmbeddingClient:
             api_key=self.settings.llm_api_key,
             base_url=self.settings.llm_base_url,
             timeout=min(30, self.settings.llm_timeout_seconds),
-            max_retries=1,
+            max_retries=0,
         )
         try:
             resp = await client.embeddings.create(
@@ -71,7 +86,7 @@ class OpenAIEmbeddingClient:
                 return None
             return vec
         except Exception as exc:
-            logger.warning("Embedding call failed, falling back to lexical retrieval: %s", exc)
+            logger.warning("Embedding unavailable (%s)", type(exc).__name__)
             return None
 
 
@@ -100,17 +115,6 @@ def lexical_score(terms: Sequence[str], haystack: str) -> float:
     lower = haystack.lower()
     hits = sum(1 for t in terms if t in lower)
     return hits / len(terms)
-
-
-def cosine_similarity(vec_a: Sequence[float] | None, vec_b: Sequence[float] | None) -> float:
-    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
-        return 0.0
-    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=False))
-    norm_a = math.sqrt(sum(a * a for a in vec_a))
-    norm_b = math.sqrt(sum(b * b for b in vec_b))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return max(0.0, dot / (norm_a * norm_b))
 
 
 def _segment_source(seg: VideoSegment) -> EvidenceSource:
@@ -211,11 +215,44 @@ class HybridRetrievalService:
         db: AsyncSession,
         *,
         embedder: EmbeddingClient | None = None,
+        model: RetrievalModel | None = None,
         settings: Settings | None = None,
     ) -> None:
         self.db = db
         self.settings = settings or get_settings()
         self.embedder: EmbeddingClient = embedder or OpenAIEmbeddingClient(self.settings)
+        self.model = model if self.settings.retrieval_use_llm else None
+        if self.model is None and self.settings.retrieval_use_llm and self.settings.llm_api_key:
+            self.model = OpenAICompatibleLlmClient(self.settings)
+        self.trace: dict[str, Any] = {
+            "query_count": 0,
+            "candidate_count": 0,
+            "route_count": 0,
+            "model_calls": 0,
+            "estimated_tokens": 0,
+            "reranker": "none",
+            "degraded": False,
+        }
+        self._matches: dict[int, str] = {}
+        self._rewrite_attempted = False
+        self._rerank_attempted = False
+        self._skip_window_embeddings = False
+
+    async def _embed(self, text: str) -> list[float] | None:
+        try:
+            async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
+                vec = await self.embedder.embed(text)
+            if vec is not None and (
+                len(vec) != 1024 or not all(math.isfinite(x) for x in vec) or not any(vec)
+            ):
+                raise ValueError("Invalid vector for video_chunks")
+            if vec is None:
+                self.trace["degraded"] = True
+            return vec
+        except Exception as exc:
+            self.trace["degraded"] = True
+            logger.warning("Falling back to lexical retrieval (%s)", type(exc).__name__)
+            return None
 
     async def ensure_chunks(
         self,
@@ -246,14 +283,21 @@ class HybridRetrievalService:
             old = existing.get(window.start_ms)
             summary = window.summary if window.fallback else f"{window.title} — {window.summary}"
             keywords = window.keywords or tokenize_query(summary)[:16]
-            if (
+            unchanged = (
                 old
                 and old.summary == summary
                 and old.keywords == keywords
                 and old.end_ms == window.end_ms
-            ):
+            )
+            if unchanged and old.embedding is not None:
                 continue
-            vec = await self.embedder.embed(f"{summary}\n{' '.join(keywords)}")
+            vec = None
+            if not self._skip_window_embeddings:
+                vec = await self._embed(f"{summary}\n{' '.join(keywords)}")
+                # Avoid one timeout per remaining window. Query variants fail independently.
+                self._skip_window_embeddings = vec is None
+            if unchanged and vec is None:
+                continue
             changes.append(
                 dict(
                     media_id=media_id,
@@ -294,20 +338,28 @@ class HybridRetrievalService:
         if not segments:
             return []
         ordered = sorted(segments, key=lambda s: s.start_ms)
+        self._matches.clear()
         if not (index and index.windows):
             direct = self._trim_to_char_budget(ordered, max_chars=max_chars, query=query)
-            if len(direct) == len(ordered):
+            # A shortened excerpt is a different object even if every timestamp survived.
+            if direct == ordered:
                 return direct
 
         chunks = await self.ensure_chunks(media_id, ordered, index.windows if index else ())
         scored_segments = await self._score_segments(media_id, ordered, chunks, query)
-        if index and index.windows:
-            # Break ties within a window using validated L1 pointers, never the generated fact text.
-            anchors = {fact.segment_start_ms for w in index.windows for fact in w.key_facts}
-            scored_segments.sort(key=lambda pair: (-pair[1], pair[0].start_ms not in anchors))
         selected = [seg for seg, _ in scored_segments]
         if index and index.chapters:
+            # Keep chapter coverage even when only one window matches the query.
+            anchors = {fact.segment_start_ms for w in index.windows for fact in w.key_facts}
+            seen = {s.start_ms for s in selected}
+            remaining = (s for s in ordered if s.start_ms not in seen)
+            selected.extend(sorted(remaining, key=lambda s: s.start_ms not in anchors))
             selected = _coverage_order(selected, index)
+        elif not selected:
+            # An analysis still needs representative context if retrieval found no matches.
+            selected = [ordered[i] for i in _spread(range(len(ordered)))]
+        elif self.settings.retrieval_neighbors:
+            selected = self._with_neighbors(selected, ordered)
         trimmed = self._trim_to_char_budget(selected, max_chars=max_chars, query=query)
         return sorted(trimmed, key=lambda s: s.start_ms)
 
@@ -360,6 +412,8 @@ class HybridRetrievalService:
         *,
         limit: int = 8,
     ) -> list[EvidenceHitOut]:
+        if not query.strip() or limit < 1:
+            return []
         segments = list(
             (
                 await self.db.scalars(
@@ -377,15 +431,13 @@ class HybridRetrievalService:
 
         hits: list[EvidenceHitOut] = []
         for seg, score in scored:
-            if score <= 0.05 and len(hits) > 0:
-                continue
             hits.append(
                 EvidenceHitOut(
                     start_ms=seg.start_ms,
                     end_ms=seg.end_ms,
                     source=_segment_source(seg),
                     score=round(score, 4),
-                    snippet=_make_snippet(seg, query),
+                    snippet=_make_snippet(seg, self._matches.get(seg.start_ms, query)),
                 )
             )
             if len(hits) >= limit:
@@ -413,6 +465,82 @@ class HybridRetrievalService:
             evidence_frames=list(seg.evidence_frames or []),
         )
 
+    def _with_neighbors(
+        self,
+        ranked: Sequence[VideoSegment],
+        ordered: Sequence[VideoSegment],
+    ) -> list[VideoSegment]:
+        positions = {s.start_ms: i for i, s in enumerate(ordered)}
+        result = {}
+        for seg in ranked:
+            result[seg.start_ms] = seg
+            i = positions[seg.start_ms]
+            left, right = i, i
+            for _ in range(self.settings.retrieval_neighbors):
+                if left and ordered[left - 1].end_ms >= ordered[left].start_ms:
+                    left -= 1
+                    result[ordered[left].start_ms] = ordered[left]
+                if (
+                    right + 1 < len(ordered)
+                    and ordered[right].end_ms >= ordered[right + 1].start_ms
+                ):
+                    right += 1
+                    result[ordered[right].start_ms] = ordered[right]
+        return list(result.values())
+
+    async def _queries(self, query: str) -> list[str]:
+        limit = self.settings.retrieval_query_limit
+        # A service instance is scoped to one job or request, including repeat tool calls.
+        if (
+            self.model
+            and limit > 1
+            and not self._rewrite_attempted
+            and (len(query) >= 8 or "?" in query or "？" in query)
+        ):
+            self._rewrite_attempted = True
+            self.trace["model_calls"] += 1
+            try:
+                async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
+                    rewrites, cost = await self.model.rewrite_queries(query, limit - 1)
+                self.trace["estimated_tokens"] += cost
+                return query_variants(query, rewrites, limit)
+            except Exception as exc:
+                self.trace["degraded"] = True
+                logger.warning("Using local query variants (%s)", type(exc).__name__)
+        return query_variants(query, [], limit)
+
+    async def _rerank(
+        self,
+        query: str,
+        scores: dict[int, float],
+        by_time: dict[int, VideoSegment],
+    ) -> None:
+        if not scores:
+            return
+        if self.trace["reranker"] == "none":
+            self.trace["reranker"] = "local"
+        if not self.model or self._rerank_attempted or len(scores) < 2:
+            return
+        self._rerank_attempted = True
+        self.trace["model_calls"] += 1
+        head = list(scores)[: self.settings.retrieval_rerank_limit]
+        excerpts = [_make_snippet(by_time[t], self._matches.get(t, query), 350) for t in head]
+        try:
+            async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
+                order, cost = await self.model.rerank_evidence(query, excerpts)
+            self.trace["estimated_tokens"] += cost
+            if any(type(i) is not int for i in order) or sorted(order) != list(range(len(head))):
+                raise ValueError("Expected a complete permutation")
+        except Exception as exc:
+            self.trace["degraded"] = True
+            logger.warning("Using local evidence order (%s)", type(exc).__name__)
+            return
+        # Reassign the head's relevance range by rank, preserving its lead over the tail.
+        floor = scores[head[-1]]
+        for rank, i in enumerate(order):
+            scores[head[i]] = 1.0 - (1.0 - floor) * rank / len(head)
+        self.trace["reranker"] = "model"
+
     async def _score_segments(
         self,
         media_id: uuid.UUID,
@@ -420,69 +548,45 @@ class HybridRetrievalService:
         chunks: Sequence[VideoChunk],
         query: str,
     ) -> list[tuple[VideoSegment, float]]:
-        terms = tokenize_query(query)
-        query_vec = await self.embedder.embed(query)
-
-        # Try PostgreSQL pgvector cosine similarity first when query vector is available
-        pg_chunk_scores: dict[uuid.UUID, float] = {}
-        if query_vec is not None and any(c.embedding is not None for c in chunks):
-            distance_expr = VideoChunk.embedding.cosine_distance(query_vec)
-            rows = (
-                await self.db.execute(
-                    select(VideoChunk.id, distance_expr.label("dist"))
+        by_time = {s.start_ms: s for s in segments}
+        texts = {
+            s.start_ms: " ".join([s.transcript or "", *(s.ocr_texts or [])]).strip()
+            for s in segments
+        }
+        windows: dict[int, list[int]] = defaultdict(list)
+        for start, text in texts.items():
+            if text:
+                windows[start // CHUNK_WINDOW_MS * CHUNK_WINDOW_MS].append(start)
+        summaries = {c.start_ms: f"{c.summary} {' '.join(c.keywords or [])}" for c in chunks}
+        pool = CandidatePool(texts, summaries, windows, self.settings.retrieval_candidate_limit)
+        queries = await self._queries(query.strip())
+        chunk_ids = [c.id for c in chunks if c.embedding is not None]
+        vectors = await asyncio.gather(*(self._embed(q) for q in queries)) if chunk_ids else []
+        for i, variant in enumerate(queries):
+            dense = []
+            if vectors and (vector := vectors[i]) is not None:
+                distance = VideoChunk.embedding.cosine_distance(vector)
+                rows = await self.db.execute(
+                    select(VideoChunk.start_ms, distance)
                     .where(
                         VideoChunk.media_id == media_id,
-                        VideoChunk.id.in_([c.id for c in chunks]),
+                        VideoChunk.id.in_(chunk_ids),
                         VideoChunk.embedding.is_not(None),
                     )
-                    .order_by(distance_expr.asc())
-                    .limit(TOP_K_CHUNKS * 2)
+                    .order_by(distance.asc(), VideoChunk.start_ms)
+                    .limit(TOP_K_CHUNKS)
                 )
-            ).all()
-            for chunk_id, dist in rows:
-                pg_chunk_scores[chunk_id] = max(0.0, 1.0 - float(dist))
+                dense = [(t, 1.0 - dist) for t, dist in rows if dist is not None and dist < 1.0]
+            pool.add(variant, dense)
 
-        # Score chunks: 0.60 semantic + 0.25 summary/keyword lexical + 0.15 OCR lexical
-        chunk_ranked: list[tuple[VideoChunk, float]] = []
-        for chunk in chunks:
-            sem = pg_chunk_scores.get(chunk.id)
-            if sem is None and query_vec is not None and chunk.embedding is not None:
-                sem = cosine_similarity(query_vec, list(chunk.embedding))
-            sem_score = sem or 0.0
-
-            kw_text = f"{chunk.summary} {' '.join(chunk.keywords or [])}"
-            lex_text = lexical_score(terms, kw_text)
-            chunk_segs = [
-                s for s in segments if s.start_ms >= chunk.start_ms and s.start_ms < chunk.end_ms
-            ]
-            ocr_blob = " ".join(" ".join(s.ocr_texts or []) for s in chunk_segs)
-            ocr_lex = lexical_score(terms, ocr_blob)
-
-            if query_vec is not None and (pg_chunk_scores or chunk.embedding is not None):
-                total = 0.60 * sem_score + 0.25 * lex_text + 0.15 * ocr_lex
-            else:
-                # Pure lexical fallback weight redistribution when vector is unavailable
-                total = 0.65 * lex_text + 0.35 * ocr_lex
-            chunk_ranked.append((chunk, total))
-
-        chunk_ranked.sort(key=lambda pair: pair[1], reverse=True)
-        top_chunks = chunk_ranked[:TOP_K_CHUNKS]
-        chunk_score_by_window = {c.start_ms: sc for c, sc in top_chunks}
-
-        # Score individual segments: 0.55 chunk + 0.25 ASR lexical + 0.20 OCR lexical
-        scored_segs: list[tuple[VideoSegment, float]] = []
-        for seg in segments:
-            bucket = (seg.start_ms // CHUNK_WINDOW_MS) * CHUNK_WINDOW_MS
-            c_score = chunk_score_by_window.get(bucket, 0.0)
-            asr_lex = lexical_score(terms, seg.transcript or "")
-            ocr_lex = lexical_score(terms, " ".join(seg.ocr_texts or []))
-            final = 0.55 * c_score + 0.25 * asr_lex + 0.20 * ocr_lex
-            # A direct L1 hit survives even if its parent summary omitted the detail.
-            final = max(final, 0.8 * max(asr_lex, ocr_lex))
-            scored_segs.append((seg, final))
-
-        scored_segs.sort(key=lambda pair: (-pair[1], pair[0].start_ms))
-        return scored_segs
+        scores = pool.ranked(query.strip())
+        self._matches = pool.matches
+        self.trace["query_count"] += len(queries)
+        self.trace["route_count"] += len(pool.routes)
+        self.trace["candidate_count"] += len(scores)
+        await self._rerank(query, scores, by_time)
+        order = diversify(scores, texts, weight=self.settings.retrieval_mmr_weight)
+        return [(by_time[t], scores[t]) for t in order]
 
     def _trim_to_char_budget(
         self,
@@ -502,7 +606,7 @@ class HybridRetrievalService:
             cost = estimate_tokens(text) + 40
             if seg_len > max_chars or cost > token_limit:
                 limit = max(1, min(max_chars // slots - 96, token_limit // slots - 40))
-                seg = _raw_excerpt(seg, query, limit)
+                seg = _raw_excerpt(seg, self._matches.get(seg.start_ms, query), limit)
                 seg_len, cost = limit + 96, limit + 40
             if kept and (used + seg_len > max_chars or used_tokens + cost > token_limit):
                 continue

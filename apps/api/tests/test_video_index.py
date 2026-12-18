@@ -351,6 +351,7 @@ async def test_worker_exposes_navigation_only_to_planner_and_verifies_against_l1
         assert job.status == "completed_with_warnings"
         assert job.evaluation_json["invalid_evidence_indexes"] == [0]
         trace = job.trace_json["video_index"]
+        assert job.trace_json["retrieval"]["query_count"] >= 1
         assert trace["level"] == "L3" and trace["model_calls"] == len(agent.calls)
         assert trace["chapters"][-1]["end_ms"] == 2400000
         assert trace["estimated_tokens"] == 8 * 25 + 30

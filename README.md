@@ -22,6 +22,7 @@ Upload a video or paste a link, choose an analysis mode (General, Learning, Revi
 - [x] **Step 6**: 5MB resumable chunked upload + SSRF-safe `yt-dlp` URL import + standalone ASR transcript & streaming MP3 audio + offline `/?demo` mode + admin failed-job replay
 - [x] **Step 7** Worker crash recovery, scheduled temporary-file cleanup, resumable ASR and analysis history
 - [x] **Step 8.1** Adaptive video indexing with versioned five-minute summaries, recursive outlines and chapter navigation
+- [x] **Step 8.2** Multi-query evidence search with BM25, pgvector, reciprocal rank fusion, reranking and diversity selection
 
 ## Adaptive video index
 
@@ -45,6 +46,26 @@ The initial build can incur extra model charges. Cache entries are scoped to one
 | `INDEX_MAX_CHILDREN` | 10 | Maximum items merged per request. |
 | `INDEX_CONCURRENCY` | 3 | Maximum concurrent local windows per build. |
 | `INDEX_TIMEOUT_SECONDS` | 180 | Shared time budget for summary generation, separate from the agent loop. |
+
+## Evidence retrieval
+
+Step 8.2 uses the existing schema. Analysis, evidence search and follow-up tools share the same retrieval code. A short analysis that fits the context budget can use the complete transcript directly.
+
+The retriever keeps the original question and can add complementary searches. Each search ranks raw ASR/OCR and window summaries with BM25 and looks up similar windows with pgvector when embeddings are available. Reciprocal rank fusion combines these lists by segment start time. The reranker sees numbered excerpts of original evidence. Maximal marginal relevance (MMR) then favors distinct evidence over repeated text. Search scores indicate relative relevance within a query and may appear out of order after MMR. An empty candidate set returns no search hits.
+
+Focused analysis adds adjacent segments within the context budget. Overview tasks retain chapter coverage. The worker records query, route and candidate counts, reranking mode, degradation and estimated chat token usage in `trace_json.retrieval`.
+
+With a configured API key, each analysis run, evidence search request or follow-up turn can incur up to one additional rewrite and one rerank call, plus embedding costs. Repeated tool calls share the chat budget. Timeouts and invalid model output fall back to local query splitting or ranking. Missing window vectors are retried on a later request.
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `RETRIEVAL_USE_LLM` | true | Allow retrieval chat calls. Set to false to keep BM25, local query splitting, embeddings and MMR only. |
+| `RETRIEVAL_QUERY_LIMIT` | 3 | Maximum searches including the original. Use 1 to disable expansion. |
+| `RETRIEVAL_CANDIDATE_LIMIT` | 32 | Maximum segments per ranking and after fusion. |
+| `RETRIEVAL_RERANK_LIMIT` | 10 | Maximum raw excerpts sent together for reranking. |
+| `RETRIEVAL_MODEL_TIMEOUT_SECONDS` | 6 | Timeout per rewrite, rerank or embedding request. |
+| `RETRIEVAL_MMR_WEIGHT` | 0.7 | Relevance weight. Use 1 for relevance alone. |
+| `RETRIEVAL_NEIGHBORS` | 1 | Contiguous segments to include on each side of focused analysis hits. Use 0 to disable. |
 
 ## Recovery and retention
 

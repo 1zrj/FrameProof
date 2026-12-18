@@ -38,7 +38,11 @@ from frameproof_api.services.media import MediaService
 from frameproof_api.services.media_tools import MediaToolsService
 from frameproof_api.services.pipeline import VideoContextBuilder
 from frameproof_api.services.pipeline.asr_cache import clear_asr_cache
-from frameproof_api.services.retrieval import EmbeddingClient, HybridRetrievalService
+from frameproof_api.services.retrieval import (
+    EmbeddingClient,
+    HybridRetrievalService,
+    RetrievalModel,
+)
 from frameproof_api.services.uploads import ChunkUploadService
 from frameproof_api.services.url_import import UrlImportService
 from frameproof_api.services.video_index import IndexBuilder, index_trace, planning_context
@@ -567,6 +571,7 @@ class AnalysisWorker:
                 retrieval = HybridRetrievalService(
                     db,
                     embedder=self.embedder,
+                    model=self.llm_client if isinstance(self.llm_client, RetrievalModel) else None,
                     settings=self.settings,
                 )
                 selected_segments = await retrieval.select_segments_for_goal(
@@ -636,7 +641,12 @@ class AnalysisWorker:
                 job.trace_json = {
                     "model": outcome.model,
                     "rounds": outcome.rounds_executed,
-                    "estimated_tokens": outcome.estimated_tokens + builder.tokens,
+                    "estimated_tokens": (
+                        outcome.estimated_tokens
+                        + builder.tokens
+                        + retrieval.trace["estimated_tokens"]
+                    ),
+                    "retrieval": retrieval.trace,
                     "video_index": index_trace(index, builder),
                     "json_retries": outcome.json_retries,
                     "stage_duration_ms": stage_durations,

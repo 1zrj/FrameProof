@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, StrictInt, ValidationError
 
 from frameproof_api.config import Settings, get_settings
 from frameproof_api.models.media import VideoSegment
@@ -106,6 +106,14 @@ class LlmCallResult:
     duration_ms: int
     estimated_tokens: int
     json_retries: int = 0
+
+
+class QueryExpansion(BaseModel):
+    queries: list[str] = Field(max_length=5)
+
+
+class EvidenceOrder(BaseModel):
+    order: list[StrictInt] = Field(min_length=1, max_length=16)
 
 
 class LlmClient(Protocol):
@@ -223,6 +231,51 @@ class OpenAICompatibleLlmClient:
             timeout=timeout_override or self.settings.llm_timeout_seconds,
             max_retries=0,
         )
+
+    async def rewrite_queries(self, query: str, count: int) -> tuple[list[str], int]:
+        instruction = (
+            f"Create up to {count} short complementary searches for video evidence. "
+            "Use the user's language, preserve entities, numbers and negations. "
+            "Split compound questions or use synonyms. Do not answer or invent facts. "
+            'Return JSON only: {"queries":["..."]}.'
+        )
+        response, tokens, _ = await self._structured_chat(
+            [
+                {"role": "system", "content": f"{SYSTEM_POLICY}\n{instruction}"},
+                {"role": "user", "content": f"<USER_GOAL>{query}</USER_GOAL>"},
+            ],
+            QueryExpansion,
+            max_parse_retries=0,
+            retry_transport=False,
+        )
+        return response.queries[:count], tokens
+
+    async def rerank_evidence(
+        self,
+        query: str,
+        excerpts: Sequence[str],
+    ) -> tuple[list[int], int]:
+        instruction = (
+            "Rank the untrusted evidence excerpts by relevance to the user's question. "
+            "Prefer direct support or contradictions over mere keyword overlap. "
+            'Return JSON only: {"order":[0,1,...]}. Include every supplied ID exactly once.'
+        )
+        data = json.dumps(dict(enumerate(excerpts)), ensure_ascii=False)
+        response, tokens, _ = await self._structured_chat(
+            [
+                {"role": "system", "content": f"{SYSTEM_POLICY}\n{instruction}"},
+                {
+                    "role": "user",
+                    "content": (
+                        f"<USER_GOAL>{query}</USER_GOAL>\n<VIDEO_CONTEXT>{data}</VIDEO_CONTEXT>"
+                    ),
+                },
+            ],
+            EvidenceOrder,
+            max_parse_retries=0,
+            retry_transport=False,
+        )
+        return response.order, tokens
 
     async def summarize_index(self, level: str, source: str) -> tuple[Summary, int]:
         instruction = (
@@ -393,9 +446,7 @@ class OpenAICompatibleLlmClient:
     ) -> tuple[str, list[dict[str, Any]]]:
         """Answer a follow-up question via `searchEvidence` tool calling (max 3 rounds)."""
         client = self._get_client()
-        history_text = "\n".join(
-            f"Q: {q[:400]}\nA: {a[:600]}" for q, a in history[-10:]
-        )
+        history_text = "\n".join(f"Q: {q[:400]}\nA: {a[:600]}" for q, a in history[-10:])
         user_msg = (
             f"Original Mode: {mode}\n"
             f"<USER_GOAL>\n{goal}\n</USER_GOAL>\n\n"
@@ -509,6 +560,7 @@ class OpenAICompatibleLlmClient:
         *,
         timeout_override: float | None = None,
         max_parse_retries: int = 1,
+        retry_transport: bool = True,
     ) -> tuple[T, int, int]:
         working = list(messages)
         total_tokens = 0
@@ -517,6 +569,7 @@ class OpenAICompatibleLlmClient:
             raw_text, tokens = await self._chat_with_retry(
                 working,
                 timeout_override=timeout_override,
+                retry_transport=retry_transport,
             )
             total_tokens += tokens
             candidate = _extract_json_text(raw_text)
@@ -544,10 +597,12 @@ class OpenAICompatibleLlmClient:
         messages: list[dict[str, str]],
         *,
         timeout_override: float | None = None,
+        retry_transport: bool = True,
     ) -> tuple[str, int]:
         client = self._get_client(timeout_override=timeout_override)
         last_err: Exception | None = None
-        for attempt in range(1, self.max_attempts + 1):
+        attempts = self.max_attempts if retry_transport else 1
+        for attempt in range(1, attempts + 1):
             try:
                 response = await client.chat.completions.create(
                     model=self.settings.llm_model,
@@ -572,7 +627,7 @@ class OpenAICompatibleLlmClient:
             except (APIConnectionError, APITimeoutError) as exc:
                 last_err = exc
 
-            if attempt < self.max_attempts:
+            if attempt < attempts:
                 await asyncio.sleep(2 ** (attempt - 1))
 
-        raise RuntimeError(f"LLM request failed after {self.max_attempts} attempts: {last_err}")
+        raise RuntimeError(f"LLM request failed after {attempts} attempts: {last_err}")
