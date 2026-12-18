@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import PositiveFloat
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve repo root .env whether invoked from repo root or apps/api
@@ -44,6 +45,7 @@ class Settings(BaseSettings):
     asr_api_key: str = ""
     asr_model: str = "TeleAI/TeleSpeechASR"
     asr_timeout_seconds: int = 180
+    asr_cache_ttl_seconds: PositiveFloat = 7200
 
     # OpenAI-compatible LLM & Agent (Step 3 & Step 5)
     llm_base_url: str = "https://api.siliconflow.cn/v1"
@@ -59,6 +61,9 @@ class Settings(BaseSettings):
     ai_rate_limit_global_per_min: int = 60
     worker_enabled: bool = True
     worker_poll_interval_seconds: float = 1.0
+    worker_lease_seconds: PositiveFloat = 180.0
+    worker_reaper_interval_seconds: PositiveFloat = 60.0
+    upload_gc_interval_seconds: PositiveFloat = 300.0
     sse_heartbeat_seconds: float = 15.0
 
     @property

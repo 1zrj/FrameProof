@@ -21,6 +21,7 @@ from frameproof_api.schemas.analysis import (
     FeedbackRequest,
     FollowUpMessageOut,
     FollowUpRequest,
+    JobSummary,
     RevisePlanRequest,
     RouteModeRequest,
     RouteModeResponse,
@@ -126,6 +127,25 @@ async def get_analysis_events(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.get("/jobs/active", response_model=list[AnalysisJobOut])
+async def active_analyses(
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> list[AnalysisJobOut]:
+    jobs = await AnalysisJobService(db).active_analyses(user.id)
+    return [AnalysisJobOut.model_validate(job) for job in jobs]
+
+
+@router.get("/jobs/history", response_model=list[JobSummary])
+async def recent_analyses(
+    media_id: Annotated[uuid.UUID, Query()],
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> list[JobSummary]:
+    jobs = await AnalysisJobService(db).recent_analyses(user.id, media_id)
+    return [JobSummary.model_validate(job) for job in jobs]
 
 
 @router.get("/jobs/{job_id}", response_model=AnalysisJobOut)

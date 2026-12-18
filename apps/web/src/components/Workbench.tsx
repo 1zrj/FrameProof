@@ -28,9 +28,11 @@ import {
   DEMO_PLAN,
   DEMO_USER,
 } from "@/lib/demoData";
+import { taskSnapshot } from "@/lib/recovery";
 import { subscribeAnalysisEvents } from "@/lib/sse";
 import {
   TERMINAL_JOB_STATUSES,
+  type AnalysisJobOut,
   type AnalysisMode,
   type MediaOut,
   type UserOut,
@@ -65,7 +67,19 @@ export function Workbench() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const listVersionRef = useRef(0);
+  const restoredRef = useRef(new Set<string>());
+  const drawerVersion = useRef(0);
   const sseStreamsRef = useRef<Map<string, AbortController>>(new Map());
+
+  function openAgent(media: MediaOut | null) {
+    drawerVersion.current++;
+    if (user && !demoMode) {
+      const key = `frameproof:drawer:${user.id}`;
+      if (media) sessionStorage.setItem(key, media.id);
+      else sessionStorage.removeItem(key);
+    }
+    setSelectedMedia(media);
+  }
 
   const showToast = useCallback((kind: ToastState["kind"], text: string) => {
     setToast({ kind, text });
@@ -78,6 +92,9 @@ export function Workbench() {
   }, [toast]);
 
   const stopAllStreams = useCallback(() => {
+    listVersionRef.current++;
+    drawerVersion.current++;
+    restoredRef.current.clear();
     for (const ac of sseStreamsRef.current.values()) {
       ac.abort();
     }
@@ -193,6 +210,7 @@ export function Workbench() {
   }, [user, demoMode, searchQuery, fetchMedia]);
 
   async function handleLogout() {
+    openAgent(null);
     stopAllStreams();
     if (!demoMode) {
       await api.logout().catch(() => {});
@@ -240,7 +258,7 @@ export function Workbench() {
     try {
       await api.deleteMedia(media.id);
       setMediaList((prev) => prev.filter((item) => item.id !== media.id));
-      if (selectedMedia?.id === media.id) setSelectedMedia(null);
+      if (selectedMedia?.id === media.id) openAgent(null);
       setTasksByMedia((prev) => {
         const next = { ...prev };
         delete next[media.id];
@@ -255,42 +273,14 @@ export function Workbench() {
   }
 
   const attachJobStream = useCallback(
-    (
-      media: MediaOut,
-      job: {
-        status: string;
-        stage: string;
-        plan_json?: ActiveTaskState["plan"];
-        result_json?: { markdown?: string } | null;
-        evaluation_json?: ActiveTaskState["evaluation"];
-        trace_json?: ActiveTaskState["trace"];
-        error_message?: string | null;
-      },
-      goal: string,
-      mode: AnalysisMode,
-      routeReason?: string,
-    ) => {
-      sseStreamsRef.current.get(media.id)?.abort();
-
-      const initialMarkdown = job.result_json?.markdown ?? null;
+    (job: AnalysisJobOut, routeReason?: string) => {
+      const { media_id: mediaId, goal, mode } = job;
+      restoredRef.current.add(mediaId);
+      sseStreamsRef.current.get(mediaId)?.abort();
+      sseStreamsRef.current.delete(mediaId);
       setTasksByMedia((prev) => ({
         ...prev,
-        [media.id]: {
-          mediaId: media.id,
-          goal,
-          mode,
-          routeReason,
-          status: job.status,
-          stage: job.stage,
-          message: initialMarkdown ? "已命中缓存分析结果" : "任务已入队，等待执行…",
-          reconnectingAttempt: 0,
-          plan: job.plan_json ?? null,
-          resultMarkdown: initialMarkdown,
-          evaluation: job.evaluation_json ?? null,
-          trace: job.trace_json ?? null,
-          errorMessage: job.error_message ?? null,
-          startedAt: Date.now(),
-        },
+        [mediaId]: taskSnapshot(job, routeReason),
       }));
 
       if (TERMINAL_JOB_STATUSES.has(job.status)) {
@@ -298,20 +288,22 @@ export function Workbench() {
       }
 
       const controller = new AbortController();
-      sseStreamsRef.current.set(media.id, controller);
+      sseStreamsRef.current.set(mediaId, controller);
 
       void subscribeAnalysisEvents({
-        mediaId: media.id,
+        mediaId,
         goal,
         mode,
         signal: controller.signal,
         onEvent: (ev) => {
+          if (controller.signal.aborted) return;
           setTasksByMedia((prev) => {
-            const cur = prev[media.id];
+            const cur = prev[mediaId];
             return {
               ...prev,
-              [media.id]: {
-                mediaId: media.id,
+              [mediaId]: {
+                mediaId,
+                jobId: ev.job_id,
                 goal,
                 mode,
                 routeReason: cur?.routeReason ?? routeReason,
@@ -329,24 +321,26 @@ export function Workbench() {
             };
           });
           if (TERMINAL_JOB_STATUSES.has(ev.status)) {
-            sseStreamsRef.current.delete(media.id);
+            sseStreamsRef.current.delete(mediaId);
           }
         },
         onReconnecting: (attempt) => {
+          if (controller.signal.aborted) return;
           setTasksByMedia((prev) => {
-            const cur = prev[media.id];
+            const cur = prev[mediaId];
             if (!cur) return prev;
-            return { ...prev, [media.id]: { ...cur, reconnectingAttempt: attempt } };
+            return { ...prev, [mediaId]: { ...cur, reconnectingAttempt: attempt } };
           });
         },
         onTerminalError: (message) => {
-          sseStreamsRef.current.delete(media.id);
+          if (controller.signal.aborted) return;
+          sseStreamsRef.current.delete(mediaId);
           setTasksByMedia((prev) => {
-            const cur = prev[media.id];
+            const cur = prev[mediaId];
             if (!cur) return prev;
             return {
               ...prev,
-              [media.id]: { ...cur, status: "failed", stage: "FAILED", errorMessage: message },
+              [mediaId]: { ...cur, status: "failed", stage: "FAILED", errorMessage: message },
             };
           });
         },
@@ -354,6 +348,35 @@ export function Workbench() {
     },
     [],
   );
+
+  const restoreAnalysis = useCallback((job: AnalysisJobOut) => {
+    // A late snapshot must never replace a newer submission or a dismissed report.
+    if (!restoredRef.current.has(job.media_id)) attachJobStream(job);
+  }, [attachJobStream]);
+
+  const userId = user?.id;
+  useEffect(() => {
+    if (!userId || demoMode) return;
+    let cancelled = false;
+    const version = drawerVersion.current;
+    const key = `frameproof:drawer:${userId}`;
+    const saved = sessionStorage.getItem(key);
+    if (saved) {
+      api.getMedia(saved).then((media) => {
+        if (!cancelled && version === drawerVersion.current) setSelectedMedia(media);
+      }).catch((error) => {
+        if (cancelled || version !== drawerVersion.current) return;
+        if (error instanceof ApiError && error.status === 404) sessionStorage.removeItem(key);
+        else showToast("error", "未能恢复上次打开的视频，请从视频库重新打开。");
+      });
+    }
+    api.activeAnalyses().then((jobs) => {
+      if (!cancelled) jobs.forEach(restoreAnalysis);
+    }).catch(() => {
+      if (!cancelled) showToast("error", "后台任务恢复失败，请打开视频查看最新进度。");
+    });
+    return () => { cancelled = true; };
+  }, [userId, demoMode, restoreAnalysis, showToast]);
 
   const handleStartTask = useCallback(
     async (media: MediaOut, goal: string, mode: AnalysisMode, routeReason?: string) => {
@@ -389,7 +412,7 @@ export function Workbench() {
           throw err;
         }
       }
-      attachJobStream(media, job, goal, mode, routeReason);
+      attachJobStream(job, routeReason);
     },
     [attachJobStream, demoMode],
   );
@@ -418,7 +441,7 @@ export function Workbench() {
         return;
       }
       const job = await api.revisePlan(media.id, goal, mode, tasks, comment);
-      attachJobStream(media, job, goal, mode);
+      attachJobStream(job);
     },
     [attachJobStream, demoMode, showToast],
   );
@@ -514,7 +537,7 @@ export function Workbench() {
           onRequireAuth={() => setAuthOpen(true)}
           onUploaded={(media) => {
             setMediaList((prev) => [media, ...prev]);
-            setSelectedMedia(media);
+            openAgent(media);
             showToast("success", `已入库 ${media.filename}，可以开始分析啦`);
           }}
           onError={(msg) => showToast("error", msg)}
@@ -599,7 +622,7 @@ export function Workbench() {
                       analyzingStage={analyzingStage}
                       deleting={deletingId === item.id}
                       downloadingAudio={downloadingAudioId === item.id}
-                      onOpenAgent={(m) => setSelectedMedia(m)}
+                      onOpenAgent={openAgent}
                       onOpenTranscript={(m) => setTranscriptMedia(m)}
                       onDownloadAudio={(m) => void handleDownloadAudio(m)}
                       onDelete={(m) => void handleDelete(m)}
@@ -642,13 +665,16 @@ export function Workbench() {
       />
 
       <AgentDrawer
+        key={selectedMedia?.id ?? "closed"}
         media={selectedMedia}
         activeTask={selectedMedia ? tasksByMedia[selectedMedia.id] ?? null : null}
         demoMode={demoMode}
-        onClose={() => setSelectedMedia(null)}
+        onClose={() => openAgent(null)}
+        onRestore={restoreAnalysis}
         onStartTask={handleStartTask}
         onRevisePlan={handleRevisePlan}
         onResetTaskView={(mediaId) => {
+          restoredRef.current.add(mediaId);
           setTasksByMedia((prev) => {
             const next = { ...prev };
             delete next[mediaId];

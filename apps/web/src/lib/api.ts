@@ -6,6 +6,7 @@ import type {
   EvidenceHitOut,
   FeedbackOut,
   FollowUpMessageOut,
+  JobSummary,
   MediaListResponse,
   MediaOut,
   PlaybackUrlOut,
@@ -290,6 +291,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ media_id: mediaId, goal, mode, tasks, comment }),
     });
+  },
+
+  getMedia(id: string): Promise<MediaOut> {
+    return requestJson(`/api/media/${encodeURIComponent(id)}`);
+  },
+
+  activeAnalyses(): Promise<AnalysisJobOut[]> {
+    return requestJson("/api/analysis/jobs/active");
+  },
+
+  analysisHistory(mediaId: string): Promise<JobSummary[]> {
+    return requestJson(`/api/analysis/jobs/history?media_id=${encodeURIComponent(mediaId)}`);
+  },
+
+  getAnalysisJob(id: string): Promise<AnalysisJobOut> {
+    return requestJson(`/api/analysis/jobs/${encodeURIComponent(id)}`);
   },
 
   getAnalysisStatus(mediaId: string, goal: string, mode: AnalysisMode): Promise<AnalysisJobOut> {

@@ -264,3 +264,100 @@ async def test_standalone_transcription_and_admin_replay(
     assert replayed.status_code == 202
     assert replayed.json()["status"] == "queued"
     assert replayed.json()["stage"] == "MANUAL_REPLAY"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_gc_removes_only_stale_uploads(
+    client: AsyncClient,
+    strong_password: str,
+) -> None:
+    import asyncio
+    import os
+
+    from frameproof_api.config import Settings
+
+    headers = await _register_and_login(client, "gc_user", strong_password)
+    settings = Settings(upload_gc_interval_seconds=0.05)
+    root = settings.resolved_storage_dir
+
+    async def upload_part() -> Path:
+        init = await client.post(
+            "/api/media/uploads/init",
+            headers=headers,
+            json={"filename": "test.mp4", "total_chunks": 1, "size_bytes": 5},
+        )
+        uid = init.json()["upload_id"]
+        part = await client.put(
+            f"/api/media/uploads/{uid}/chunks/0", headers=headers, content=b"hello"
+        )
+        assert part.status_code == 204
+        return root / "chunk-uploads" / uid / "part-00000"
+
+    active = await upload_part()
+    expired = await upload_part()
+    orphan = root / "chunk-uploads" / str(uuid.uuid4()) / "part-00001"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_bytes(b"old")
+    fresh = orphan.with_name("part-00002")
+    fresh.write_bytes(b"new")
+    merge = root / "videos" / str(uuid.uuid4()) / f"{uuid.uuid4()}.mp4.merge"
+    merge.parent.mkdir(parents=True)
+    merge.write_bytes(b"merge")
+    for path in (orphan, active, merge):
+        os.utime(path, (100, 100))
+    worker = AnalysisWorker(settings=settings)
+    worker.start()
+    try:
+        async with asyncio.timeout(3):
+            while orphan.exists() or merge.exists():
+                await asyncio.sleep(0.02)
+            async with get_session_factory()() as db:
+                await db.execute(
+                    update(UploadSession)
+                    .where(UploadSession.id == uuid.UUID(expired.parent.name))
+                    .values(expires_at=datetime.now(UTC) - timedelta(hours=1))
+                )
+                await db.commit()
+            while expired.exists():
+                await asyncio.sleep(0.02)
+    finally:
+        await worker.stop()
+    assert active.read_bytes() == b"hello"
+    assert fresh.read_bytes() == b"new"
+
+
+@pytest.mark.asyncio
+async def test_gc_retries_only_blocked_session(
+    client: AsyncClient,
+    strong_password: str,
+) -> None:
+    from frameproof_api.services.storage import LocalStorageBackend
+
+    headers = await _register_and_login(client, "gc_blocked", strong_password)
+    ids = []
+    for _ in range(2):
+        init = await client.post(
+            "/api/media/uploads/init",
+            headers=headers,
+            json={
+                "filename": "file.mp4",
+                "total_chunks": 1,
+                "size_bytes": 1,
+            },
+        )
+        ids.append(uuid.UUID(init.json()["upload_id"]))
+
+    class BlockedFilesystem(LocalStorageBackend):
+        async def delete(self, key: str) -> None:
+            if str(ids[0]) in key:
+                raise PermissionError("file in use")
+            await super().delete(key)
+
+    async with get_session_factory()() as db:
+        await db.execute(
+            update(UploadSession).values(expires_at=datetime.now(UTC) - timedelta(hours=1))
+        )
+        await db.commit()
+        assert await ChunkUploadService(db, storage=BlockedFilesystem()).cleanup_expired() == 1
+        assert await db.get(UploadSession, ids[1]) is None
+        assert await ChunkUploadService(db).cleanup_expired() == 1

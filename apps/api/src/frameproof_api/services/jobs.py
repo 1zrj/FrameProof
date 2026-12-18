@@ -6,12 +6,15 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
+from sqlalchemy.orm.exc import StaleDataError
 
 from frameproof_api.config import Settings, get_settings
 from frameproof_api.db import get_session_factory
@@ -34,7 +37,9 @@ from frameproof_api.services.events import publish_job_event
 from frameproof_api.services.media import MediaService
 from frameproof_api.services.media_tools import MediaToolsService
 from frameproof_api.services.pipeline import VideoContextBuilder
+from frameproof_api.services.pipeline.asr_cache import clear_asr_cache
 from frameproof_api.services.retrieval import EmbeddingClient, HybridRetrievalService
+from frameproof_api.services.uploads import ChunkUploadService
 from frameproof_api.services.url_import import UrlImportService
 
 logger = logging.getLogger(__name__)
@@ -233,6 +238,63 @@ class AnalysisJobService:
             raise AppError(404, "JOB_NOT_FOUND", "No analysis job found for this goal and mode.")
         return job
 
+    async def active_analyses(self, user_id: uuid.UUID) -> Sequence[AnalysisJob]:
+        # The workbench has one live stream per video, independent of library pagination.
+        ranked = (
+            select(
+                AnalysisJob.id,
+                func.row_number()
+                .over(
+                    partition_by=AnalysisJob.media_id,
+                    order_by=(AnalysisJob.created_at.desc(), AnalysisJob.id.desc()),
+                )
+                .label("position"),
+            )
+            .where(
+                AnalysisJob.user_id == user_id,
+                AnalysisJob.job_type.in_(("ANALYSIS", "REVISE")),
+                AnalysisJob.status.in_(("queued", "running")),
+            )
+            .subquery()
+        )
+        return (
+            await self.db.scalars(
+                select(AnalysisJob)
+                .join(ranked, ranked.c.id == AnalysisJob.id)
+                .where(ranked.c.position == 1)
+            )
+        ).all()
+
+    async def recent_analyses(
+        self,
+        user_id: uuid.UUID,
+        media_id: uuid.UUID,
+    ) -> Sequence[AnalysisJob]:
+        await MediaService(self.db).get_owned_media(user_id, media_id)
+        return (
+            await self.db.scalars(
+                select(AnalysisJob)
+                .options(
+                    load_only(
+                        AnalysisJob.id,
+                        AnalysisJob.media_id,
+                        AnalysisJob.job_type,
+                        AnalysisJob.mode,
+                        AnalysisJob.goal,
+                        AnalysisJob.status,
+                        AnalysisJob.created_at,
+                    )
+                )
+                .where(
+                    AnalysisJob.user_id == user_id,
+                    AnalysisJob.media_id == media_id,
+                    AnalysisJob.job_type.in_(("ANALYSIS", "REVISE")),
+                )
+                .order_by(AnalysisJob.created_at.desc(), AnalysisJob.id.desc())
+                .limit(20)
+            )
+        ).all()
+
     async def get_owned_job(self, user_id: uuid.UUID, job_id: uuid.UUID) -> AnalysisJob:
         job = await self.db.scalar(
             select(AnalysisJob).where(AnalysisJob.id == job_id, AnalysisJob.user_id == user_id)
@@ -259,21 +321,106 @@ class AnalysisWorker:
         self.verifier: EvidenceVerifier = verifier or EvidenceVerifier()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._maintenance: list[asyncio.Task[None]] = []
 
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._stop_event.clear()
             self._task = asyncio.create_task(self._run_loop(), name="frameproof-analysis-worker")
+            self._maintenance = [
+                asyncio.create_task(
+                    self._periodic(
+                        self.reap_stalled_jobs, self.settings.worker_reaper_interval_seconds
+                    )
+                ),
+                asyncio.create_task(
+                    self._periodic(self.cleanup_uploads, self.settings.upload_gc_interval_seconds)
+                ),
+            ]
 
     async def stop(self) -> None:
         self._stop_event.set()
         if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+            tasks = [self._task, *self._maintenance]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._maintenance.clear()
             self._task = None
+
+    async def _periodic(self, action: Callable[[], Awaitable[int]], interval: float) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await action()
+            except Exception:
+                logger.exception("Worker maintenance failed: %s", action.__name__)
+            await asyncio.sleep(interval)
+
+    async def cleanup_uploads(self) -> int:
+        async with get_session_factory()() as db:
+            uploads = ChunkUploadService(db, settings=self.settings)
+            expired = await uploads.cleanup_expired()
+            orphans = await uploads.cleanup_orphans()
+        cached = await asyncio.to_thread(
+            clear_asr_cache,
+            self.settings.resolved_storage_dir,
+            ttl=self.settings.asr_cache_ttl_seconds,
+        )
+        return expired + orphans + cached
+
+    async def reap_stalled_jobs(self) -> int:
+        cutoff = func.now() - timedelta(seconds=self.settings.worker_lease_seconds)
+        async with get_session_factory()() as db:
+            jobs = (
+                await db.scalars(
+                    select(AnalysisJob)
+                    .where(AnalysisJob.status == "running", AnalysisJob.updated_at < cutoff)
+                    .order_by(AnalysisJob.updated_at)
+                    .limit(100)
+                    .with_for_update(skip_locked=True)
+                )
+            ).all()
+            for job in jobs:
+                exhausted = job.attempts >= job.max_attempts
+                job.status = "dead_lettered" if exhausted else "queued"
+                job.stage = "DEAD_LETTERED" if exhausted else "RETRYING"
+                job.error_type = "WorkerLeaseExpired"
+                job.error_message = "Worker heartbeat expired."
+                job.next_run_at = func.now()
+                job.sequence += 1
+                if exhausted and job.job_type == "URL_IMPORT":
+                    await db.execute(
+                        update(MediaFile)
+                        .where(MediaFile.id == job.media_id)
+                        .values(status="FAILED")
+                    )
+                await publish_job_event(db, job)
+            await db.commit()
+            return len(jobs)
+
+    async def _heartbeat(self, job: AnalysisJob) -> None:
+        # Separate transaction so a slow model or FFmpeg call cannot hold up the lease.
+        while True:
+            await asyncio.sleep(self.settings.worker_lease_seconds / 3)
+            try:
+                async with get_session_factory()() as db:
+                    await db.execute(
+                        update(AnalysisJob)
+                        .where(
+                            AnalysisJob.id == job.id,
+                            AnalysisJob.status == "running",
+                            AnalysisJob.sequence == job.sequence,
+                        )
+                        .values(updated_at=func.now())
+                    )
+                    await db.commit()
+            except Exception:
+                logger.exception("Failed to renew worker lease")
+
+    @staticmethod
+    async def _stop_heartbeat(task: asyncio.Task[None]) -> None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -306,10 +453,10 @@ class AnalysisWorker:
         job.status = "running"
         job.stage = "CONSUMING"
         job.attempts += 1
+        job.error_type = job.error_message = None
         job.sequence += 1
         await publish_job_event(db, job)
         await db.commit()
-        await db.refresh(job)
         return job
 
     async def run_once(self) -> bool:
@@ -319,16 +466,31 @@ class AnalysisWorker:
                 return False
             job_id = job.id
 
-        await self.execute_job(job_id)
+        try:
+            await self.execute_job(job_id, expected_sequence=job.sequence)
+        except StaleDataError:
+            logger.warning("Lost claim for job %s, discarding stale work", job_id)
         return True
 
-    async def execute_job(self, job_id: uuid.UUID) -> AnalysisJob:
+    async def execute_job(
+        self,
+        job_id: uuid.UUID,
+        *,
+        expected_sequence: int | None = None,
+    ) -> AnalysisJob:
         stage_durations: dict[str, int] = {}
 
-        async with get_session_factory()() as db:
+        async with get_session_factory()() as db, AsyncExitStack() as stack:
             job = await db.scalar(select(AnalysisJob).where(AnalysisJob.id == job_id))
             if job is None:
                 raise LookupError(f"Job {job_id} not found")
+            if expected_sequence is not None and (
+                job.sequence != expected_sequence or job.status != "running"
+            ):
+                raise StaleDataError("Job was reclaimed before execution")
+            stack.push_async_callback(
+                self._stop_heartbeat, asyncio.create_task(self._heartbeat(job))
+            )
 
             media = await db.scalar(select(MediaFile).where(MediaFile.id == job.media_id))
             if media is None:
@@ -484,6 +646,8 @@ class AnalysisWorker:
                 await db.refresh(job)
                 return job
 
+            except StaleDataError:
+                raise
             except Exception as exc:
                 if job.job_type == "URL_IMPORT":
                     media.status = "FAILED"

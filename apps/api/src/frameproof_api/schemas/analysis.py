@@ -162,7 +162,7 @@ class RevisePlanRequest(BaseModel):
     comment: str = Field(default="", max_length=500)
 
 
-class AnalysisJobOut(BaseModel):
+class JobSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
@@ -171,6 +171,10 @@ class AnalysisJobOut(BaseModel):
     mode: str
     goal: str
     status: str
+    created_at: datetime
+
+
+class AnalysisJobOut(JobSummary):
     stage: str
     sequence: int
     attempts: int
@@ -182,7 +186,6 @@ class AnalysisJobOut(BaseModel):
     trace_json: dict[str, Any] | None = None
     error_type: str | None = None
     error_message: str | None = None
-    created_at: datetime
     updated_at: datetime
 
 

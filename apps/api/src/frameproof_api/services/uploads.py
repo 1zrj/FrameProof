@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import aiofiles
 from sqlalchemy import delete, select
@@ -18,6 +22,44 @@ from frameproof_api.services.storage import LocalStorageBackend, StorageBackend,
 
 MAX_CHUNK_BYTES = 5 * 1024 * 1024  # 5 MiB
 UPLOAD_TTL_HOURS = 24
+logger = logging.getLogger(__name__)
+
+
+def _sweep_temporary_files(root: Path, active: set[str], cutoff: float) -> int:
+    """Remove only old application-owned temporary files. Never follow directory links."""
+    removed = 0
+    for category in ("chunk-uploads", "videos"):
+        base = root / category
+        if not base.is_dir() or base.resolve() != base:
+            continue
+        for folder in base.iterdir():
+            try:
+                if str(uuid.UUID(folder.name)) != folder.name:
+                    continue
+            except ValueError:
+                continue
+            if not folder.is_dir() or folder.resolve() != folder:
+                continue
+            if category == "chunk-uploads" and folder.name in active:
+                continue
+            try:
+                for path in folder.iterdir():
+                    if category == "chunk-uploads":
+                        if not re.fullmatch(r"part-\d{5,}", path.name):
+                            continue
+                    elif not re.fullmatch(r"[a-f0-9-]{36}\.\w+\.(part|merge)", path.name):
+                        continue
+                    if path.is_symlink() or not path.is_file() or path.stat().st_mtime >= cutoff:
+                        continue
+                    path.unlink(missing_ok=True)
+                    removed += 1
+                if category == "chunk-uploads" and not any(folder.iterdir()):
+                    folder.rmdir()
+            except FileNotFoundError:
+                continue  # Concurrent sweep or upload completion.
+            except OSError:
+                logger.warning("Unable to clean temporary files in %s", folder, exc_info=True)
+    return removed
 
 
 def compute_manifest_fingerprint(part_sha256_hexes: list[str]) -> str:
@@ -269,19 +311,38 @@ class ChunkUploadService:
         expired = list(
             (
                 await self.db.scalars(
-                    select(UploadSession).where(
+                    select(UploadSession)
+                    .where(
                         UploadSession.media_id.is_(None),
                         UploadSession.expires_at <= now,
                     )
+                    .with_for_update(skip_locked=True)
                 )
             ).all()
         )
+        cleaned = 0
         for sess in expired:
-            await self._delete_chunk_files(sess.id, sess.total_chunks)
+            try:
+                await self._delete_chunk_files(sess.id, sess.total_chunks)
+            except OSError:
+                logger.warning("Will retry cleanup of upload %s", sess.id, exc_info=True)
+                continue
             await self.db.delete(sess)
+            cleaned += 1
         if expired:
             await self.db.commit()
-        return len(expired)
+        return cleaned
+
+    async def cleanup_orphans(self) -> int:
+        if not isinstance(self.storage, LocalStorageBackend):
+            return 0
+        cutoff = datetime.now(UTC) - timedelta(hours=UPLOAD_TTL_HOURS)
+        ids = await self.db.scalars(
+            select(UploadSession.id).where(UploadSession.media_id.is_(None))
+        )
+        return await asyncio.to_thread(
+            _sweep_temporary_files, self.storage.root, {str(uid) for uid in ids}, cutoff.timestamp()
+        )
 
     async def _delete_chunk_files(self, upload_id: uuid.UUID, total_chunks: int) -> None:
         for idx in range(total_chunks):

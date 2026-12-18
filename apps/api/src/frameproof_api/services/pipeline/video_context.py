@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from frameproof_api.config import Settings, get_settings
 from frameproof_api.models.media import MediaFile, VideoSegment
 from frameproof_api.services.pipeline.asr import AsrClient, OpenAICompatibleAsrClient
+from frameproof_api.services.pipeline.asr_cache import transcribe_chunk
 from frameproof_api.services.pipeline.dhash import compute_dhash, is_near_duplicate
 from frameproof_api.services.pipeline.ffmpeg import (
     extract_keyframes,
@@ -141,7 +142,7 @@ class VideoContextBuilder:
 
         with tempfile.TemporaryDirectory(prefix="frameproof-ctx-") as tmp_str:
             work_dir = Path(tmp_str)
-            asr_task = self._run_asr_branch(video_path, work_dir / "audio", duration_ms)
+            asr_task = self._run_asr_branch(media.id, video_path, work_dir / "audio", duration_ms)
             ocr_task = self._run_visual_branch(
                 media.id, video_path, work_dir / "frames", duration_ms
             )
@@ -173,6 +174,7 @@ class VideoContextBuilder:
 
     async def _run_asr_branch(
         self,
+        media_id: uuid.UUID,
         video_path: Path,
         audio_dir: Path,
         duration_ms: int | None,
@@ -185,7 +187,9 @@ class VideoContextBuilder:
         )
         parts: list[TranscriptPart] = []
         for chunk in chunks:
-            text = await self.asr_client.transcribe(chunk.path)
+            text = await transcribe_chunk(
+                self.asr_client, chunk, media_id, self.storage, self.settings
+            )
             if text.strip():
                 parts.append(
                     TranscriptPart(start_ms=chunk.start_ms, end_ms=chunk.end_ms, text=text)

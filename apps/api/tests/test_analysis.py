@@ -327,3 +327,154 @@ async def test_realtime_sse_over_pg_listen_notify(
     assert events[-1]["status"] == "completed"
     assert events[-1]["stage"] == "ANALYSIS_COMPLETED"
     assert "[00:15]" in str(events[-1]["result_markdown"])
+
+
+@pytest.mark.asyncio
+async def test_worker_recovers_expired_claims_and_fences_old_writes(
+    client: AsyncClient,
+    strong_password: str,
+) -> None:
+    from sqlalchemy.orm.exc import StaleDataError
+
+    from frameproof_api.config import Settings
+
+    headers, media_id = await _setup_media_with_segments(client, "resumer", strong_password)
+    await client.post(
+        "/api/analysis/jobs", headers=headers, json={"media_id": str(media_id), "goal": "recover"}
+    )
+    worker = AnalysisWorker(settings=Settings(worker_lease_seconds=0.1))
+    async with get_session_factory()() as db:
+        old = await worker.claim_next_job(db)
+        assert old is not None
+        old.plan_json = {"tasks": ["resume"]}
+        old.max_attempts = 2
+        await db.commit()
+        assert await worker.reap_stalled_jobs() == 0
+        await asyncio.sleep(0.15)
+        assert await worker.reap_stalled_jobs() == 1
+        async with get_session_factory()() as other:
+            retry = await worker.claim_next_job(other)
+            assert retry is not None and retry.id == old.id
+            assert retry.attempts == 2 and retry.plan_json == {"tasks": ["resume"]}
+            assert retry.sequence > old.sequence
+            old.status = "completed"
+            old.sequence += 1
+            with pytest.raises(StaleDataError):
+                await db.commit()
+            await db.rollback()
+            await asyncio.sleep(0.15)
+            assert await worker.reap_stalled_jobs() == 1
+            await other.refresh(retry)
+            assert retry.status == "dead_lettered"
+
+
+@pytest.mark.asyncio
+async def test_slow_analysis_keeps_lease_alive(client: AsyncClient, strong_password: str) -> None:
+    from frameproof_api.config import Settings
+
+    headers, media_id = await _setup_media_with_segments(client, "heartbeats", strong_password)
+    response = await client.post(
+        "/api/analysis/jobs", headers=headers, json={"media_id": str(media_id), "goal": "slow"}
+    )
+    job_id = response.json()["id"]
+
+    reaped = []
+
+    class SlowLLM(_FakeGroundedLlm):
+        async def plan_analysis(self, **kwargs):
+            await asyncio.sleep(0.6)
+            reaped.append(await worker.reap_stalled_jobs())
+            return await super().plan_analysis(**kwargs)
+
+    worker = AnalysisWorker(llm_client=SlowLLM(), settings=Settings(worker_lease_seconds=0.3))
+    await worker.run_once()
+    assert reaped == [0]
+    snapshot = await client.get(f"/api/analysis/jobs/{job_id}", headers=headers)
+    assert snapshot.json()["status"].startswith("completed")
+
+
+@pytest.mark.asyncio
+async def test_restore_active_and_recent_reports_are_owner_scoped(
+    client: AsyncClient,
+    strong_password: str,
+) -> None:
+    headers, media_id = await _setup_media_with_segments(client, "reader", strong_password)
+    other, _ = await _setup_media_with_segments(client, "other_reader", strong_password)
+    jobs = "/api/analysis/jobs"
+    first = await client.post(
+        jobs, headers=headers, json={"media_id": str(media_id), "goal": "original"}
+    )
+    await AnalysisWorker(llm_client=_FakeGroundedLlm()).run_once()
+    revision = await client.post(
+        f"{jobs}/revise",
+        headers=headers,
+        json={
+            "media_id": str(media_id),
+            "goal": "original",
+            "mode": "GENERAL",
+            "tasks": ["review"],
+        },
+    )
+    await client.post(f"/api/media/{media_id}/transcribe", headers=headers)
+    active = await client.get(f"{jobs}/active", headers=headers)
+    assert active.status_code == 200
+    assert [j["id"] for j in active.json()] == [revision.json()["id"]]
+    assert (await client.get(f"{jobs}/active", headers=other)).json() == []
+    history = f"{jobs}/history?media_id={media_id}"
+    assert (await client.get(history, headers=other)).status_code == 404
+    assert (await client.get(f"/api/media/{media_id}", headers=other)).status_code == 404
+    reopened = await client.get(f"/api/media/{media_id}", headers=headers)
+    assert reopened.json()["id"] == str(media_id)
+    await AnalysisWorker(llm_client=_FakeGroundedLlm()).run_once()
+    reports = (await client.get(history, headers=headers)).json()
+    assert [j["id"] for j in reports] == [revision.json()["id"], first.json()["id"]]
+    assert "result_json" not in reports[0]
+    detail = await client.get(f"{jobs}/{reports[1]['id']}", headers=headers)
+    assert detail.json()["result_json"]["markdown"]
+
+
+@pytest.mark.asyncio
+async def test_worker_restart_resumes_interrupted_analysis(
+    client: AsyncClient,
+    strong_password: str,
+) -> None:
+    from frameproof_api.config import Settings
+
+    headers, media_id = await _setup_media_with_segments(client, "restart", strong_password)
+    created = await client.post(
+        "/api/analysis/jobs", headers=headers, json={"media_id": str(media_id), "goal": "restart"}
+    )
+    entered = asyncio.Event()
+
+    class Interrupted(_FakeGroundedLlm):
+        async def generate_analysis(self, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+    settings = Settings(
+        worker_lease_seconds=0.45,
+        worker_reaper_interval_seconds=0.05,
+        worker_poll_interval_seconds=0.05,
+    )
+    worker = AnalysisWorker(llm_client=Interrupted(), settings=settings)
+    worker.start()
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+    finally:
+        await worker.stop()
+
+    replacement = AnalysisWorker(llm_client=_FakeGroundedLlm(), settings=settings)
+    replacement.start()
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                response = await client.get(
+                    f"/api/analysis/jobs/{created.json()['id']}", headers=headers
+                )
+                if response.json()["status"].startswith("completed"):
+                    break
+                await asyncio.sleep(0.05)
+        assert response.json()["attempts"] == 2
+        assert response.json()["result_json"]["markdown"]
+    finally:
+        await replacement.stop()

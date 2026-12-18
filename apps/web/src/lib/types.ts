@@ -117,6 +117,10 @@ export interface AnalysisJobOut {
   updated_at: string;
 }
 
+export type JobSummary = Pick<AnalysisJobOut,
+  "id" | "media_id" | "job_type" | "mode" | "goal" | "status" | "created_at"
+>;
+
 export interface TaskEventPayload {
   job_id: string;
   media_id: string;

@@ -18,6 +18,7 @@ from frameproof_api.models.media import MediaFile, VideoSegment
 from frameproof_api.services.events import publish_job_event
 from frameproof_api.services.media import MediaService
 from frameproof_api.services.pipeline.asr import AsrClient, OpenAICompatibleAsrClient
+from frameproof_api.services.pipeline.asr_cache import transcribe_chunk
 from frameproof_api.services.pipeline.ffmpeg import split_audio_chunks
 from frameproof_api.services.storage import StorageBackend, get_storage
 
@@ -149,7 +150,11 @@ class MediaToolsService:
                 )
                 parts: list[str] = []
                 for ch in chunks:
-                    text = (await self.asr_client.transcribe(ch.path)).strip()
+                    text = (
+                        await transcribe_chunk(
+                            self.asr_client, ch, media.id, self.storage, self.settings
+                        )
+                    ).strip()
                     if text:
                         parts.append(text)
                 if not parts:

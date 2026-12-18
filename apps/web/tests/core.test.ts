@@ -75,3 +75,21 @@ test("Markdown parser strips <think>, skips timestamps inside code, and ignores 
   assert.equal(inline[0].type, "text");
   assert.ok(inline[0].value.includes("<script>"));
 });
+
+test("restore prioritizes live jobs and preserves revision timing and report content", async () => {
+  const { taskSnapshot, preferredJob } = await import("../src/lib/recovery.ts");
+  const report = {
+    id: "revision", media_id: "movie", goal: "提炼重点", mode: "LEARNING" as const,
+    job_type: "REVISE", status: "completed_with_warnings" as const, stage: "DONE",
+    attempts: 1, sequence: 10, created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:10:00Z", result_json: { markdown: "新版报告" },
+    previous_result_json: { markdown: "上一版报告" },
+  };
+  const live = { ...report, id: "live", status: "running" as const, result_json: null };
+  assert.equal(preferredJob([report, live])?.id, "live");
+  assert.equal(preferredJob([report])?.id, "revision");
+  assert.equal(preferredJob([]), undefined);
+  assert.equal(taskSnapshot(live).startedAt, Date.UTC(2026, 11, 1, 10));
+  assert.equal(taskSnapshot(live).resultMarkdown, null);
+  assert.equal(taskSnapshot(report).resultMarkdown, "新版报告");
+});

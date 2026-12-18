@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 
 import { ApiError, api } from "@/lib/api";
+import { preferredJob } from "@/lib/recovery";
 import {
   DEMO_EVIDENCE_DETAILS,
   DEMO_EVIDENCE_HITS,
@@ -35,10 +36,12 @@ import {
   MODE_OPTIONS,
   TERMINAL_JOB_STATUSES,
   type AgentPlan,
+  type AnalysisJobOut,
   type AnalysisMode,
   type EvidenceDetailOut,
   type EvidenceHitOut,
   type FollowUpMessageOut,
+  type JobSummary,
   type MediaOut,
   type ModeSelection,
   type TaskEventPayload,
@@ -46,6 +49,7 @@ import {
 import { SafeMarkdown } from "./SafeMarkdown";
 
 export interface ActiveTaskState {
+  jobId?: string;
   mediaId: string;
   goal: string;
   mode: AnalysisMode;
@@ -67,6 +71,7 @@ interface AgentDrawerProps {
   activeTask: ActiveTaskState | null;
   demoMode?: boolean;
   onClose: () => void;
+  onRestore: (job: AnalysisJobOut) => void;
   onStartTask: (
     media: MediaOut,
     goal: string,
@@ -103,6 +108,7 @@ export function AgentDrawer({
   activeTask,
   demoMode = false,
   onClose,
+  onRestore,
   onStartTask,
   onRevisePlan,
   onResetTaskView,
@@ -140,6 +146,46 @@ export function AgentDrawer({
   const [followUpLoading, setFollowUpLoading] = useState(false);
   const [followUpError, setFollowUpError] = useState<string | null>(null);
   const [feedbackRating, setFeedbackRating] = useState<-1 | 1 | null>(null);
+  const [history, setHistory] = useState<JobSummary[]>([]);
+  const [historyError, setHistoryError] = useState(false);
+  const [restoring, setRestoring] = useState(Boolean(media && !demoMode && !activeTask));
+  const [archiveId, setArchiveId] = useState("");
+  const [archive, setArchive] = useState<AnalysisJobOut | null>(null);
+  const [archiveError, setArchiveError] = useState(false);
+  const mediaId = media?.id;
+  const currentId = activeTask?.jobId;
+  const currentStatus = activeTask?.status;
+
+  useEffect(() => {
+    if (!mediaId || demoMode) return;
+    let cancelled = false;
+    async function loadHistory(id: string) {
+      const rows = await api.analysisHistory(id);
+      if (cancelled) return;
+      setHistoryError(false);
+      setHistory(rows.filter((row) =>
+        row.status === "completed" || row.status === "completed_with_warnings"
+      ));
+      const recent = preferredJob(rows);
+      if (!currentId && recent) {
+        const job = await api.getAnalysisJob(recent.id);
+        if (!cancelled) onRestore(job);
+      }
+    }
+    loadHistory(mediaId)
+      .catch(() => { if (!cancelled) setHistoryError(true); })
+      .finally(() => { if (!cancelled) setRestoring(false); });
+    return () => { cancelled = true; };
+  }, [mediaId, demoMode, currentId, currentStatus, onRestore]);
+
+  useEffect(() => {
+    if (!archiveId) return;
+    let cancelled = false;
+    api.getAnalysisJob(archiveId)
+      .then((job) => { if (!cancelled) setArchive(job); })
+      .catch(() => { if (!cancelled) setArchiveError(true); });
+    return () => { cancelled = true; };
+  }, [archiveId]);
 
   // Load signed playback URL + restore saved draft when media changes
   useEffect(() => {
@@ -490,6 +536,48 @@ export function AgentDrawer({
             )}
           </div>
 
+          {historyError && (
+            <p role="alert" className="text-xs text-warning">分析历史加载失败，请重新打开视频。</p>
+          )}
+          {history.length > 0 && (
+            <section className="space-y-3 rounded-xl border border-border bg-bg p-3">
+              <label className="flex items-center gap-3 text-xs text-text-muted">
+                <span className="shrink-0">历史报告</span>
+                <select
+                  className="min-w-0 flex-1 truncate rounded-lg border border-border bg-surface p-2 text-text"
+                  value={archiveId}
+                  onChange={(e) => {
+                    setArchive(null);
+                    setArchiveError(false);
+                    setArchiveId(e.target.value);
+                  }}
+                >
+                  <option value="">查看当前任务</option>
+                  {history.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {new Date(item.created_at).toLocaleString("zh-CN")} · {item.job_type === "REVISE" ? "修订" : "分析"} · {item.goal}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {archiveId && (
+                <>
+                  <div className="flex items-center justify-between text-xs text-text-muted">
+                    <span>历史版本 · 只读</span>
+                    <button type="button" className="text-accent" onClick={() => setArchiveId("")}>
+                      返回当前任务
+                    </button>
+                  </div>
+                  {archiveError ? <p role="alert">无法加载报告，请重新选择。</p>
+                    : archive?.result_json?.markdown
+                      ? <SafeMarkdown markdown={archive.result_json.markdown} onSeek={seekVideo} />
+                      : <p role="status">正在加载报告…</p>}
+                </>
+              )}
+            </section>
+          )}
+          {restoring && !activeTask && <p role="status">正在恢复分析记录…</p>}
+
           {/* State 1: Running SSE Progress */}
           {isRunning && activeTask && (
             <section className="space-y-4 rounded-2xl border border-accent/30 bg-bg p-5">
@@ -532,7 +620,7 @@ export function AgentDrawer({
           )}
 
           {/* State 2: Completed Result + Diagnostics + Plan Editor + Evidence Search + Follow-Up */}
-          {activeTask && activeTask.resultMarkdown && !isRunning && (
+          {!archiveId && activeTask && activeTask.resultMarkdown && !isRunning && (
             <section className="space-y-4">
               {/* Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-bg px-3.5 py-2.5">
@@ -887,7 +975,7 @@ export function AgentDrawer({
           )}
 
           {/* State 3: Goal Composer */}
-          {(!activeTask || (!isRunning && !activeTask.resultMarkdown)) && (
+          {!archiveId && !restoring && (!activeTask || (!isRunning && !activeTask.resultMarkdown)) && (
             <form
               onSubmit={handleStart}
               className="space-y-4 rounded-2xl border border-border bg-bg p-5"

@@ -240,6 +240,15 @@ async def list_media(
     )
 
 
+@router.get("/{media_id}", response_model=MediaOut)
+async def get_media(
+    media_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> MediaOut:
+    return MediaOut.model_validate(await MediaService(db).get_owned_media(user.id, media_id))
+
+
 @router.get("/{media_id}/playback", response_model=PlaybackUrlOut)
 async def get_playback_url(
     media_id: uuid.UUID,

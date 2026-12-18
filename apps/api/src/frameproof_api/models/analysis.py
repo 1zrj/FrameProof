@@ -91,6 +91,8 @@ class AnalysisJob(Base):
     sequence: Mapped[int] = mapped_column(
         BigInteger, nullable=False, server_default=text("1")
     )
+    # Every state transition increments sequence. Reject writes from a superseded worker.
+    __mapper_args__ = {"version_id_col": sequence, "version_id_generator": False}
 
     plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     draft_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)

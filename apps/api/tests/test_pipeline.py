@@ -290,3 +290,70 @@ async def test_video_context_builder_dedup_degradation_and_md5_reuse(
             (await db.scalars(select(MediaFile).where(MediaFile.id == media3.id))).all()
         )
         assert len(reloaded) == 1
+
+
+@pytest.mark.asyncio
+async def test_asr_retry_reuses_only_successful_chunks_across_services(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from frameproof_api.services.jobs import AnalysisWorker
+    from frameproof_api.services.media import MediaService
+    from frameproof_api.services.media_tools import MediaToolsService
+
+    async def split(_video, folder, **kwargs):
+        folder.mkdir(exist_ok=True)
+        chunks = []
+        for i in range(2):
+            path = folder / f"{i}.mp3"
+            path.write_bytes(bytes([i]))
+            chunks.append(AudioChunk(i, i * 60_000, (i + 1) * 60_000, path))
+        return chunks
+
+    class Speech:
+        def __init__(self):
+            self.calls = []
+
+        async def transcribe(self, audio_path):
+            self.calls.append(audio_path.stem)
+            if self.calls == ["0", "1"]:
+                raise RuntimeError("interrupted")
+            return f"part {audio_path.stem}"
+
+    monkeypatch.setattr("frameproof_api.services.pipeline.video_context.split_audio_chunks", split)
+    monkeypatch.setattr("frameproof_api.services.media_tools.split_audio_chunks", split)
+    speech = Speech()
+    storage = LocalStorageBackend()
+    async with get_session_factory()() as db:
+        user = User(username="asr_resume", password_hash="unused")
+        db.add(user)
+        await db.flush()
+        stored = await storage.save_bytes("videos/retry.mp4", b"data")
+        media = MediaFile(
+            user_id=user.id,
+            filename="retry.mp4",
+            storage_key=stored.storage_key,
+            size_bytes=4,
+            duration_ms=120_000,
+        )
+        db.add(media)
+        await db.commit()
+        builder = VideoContextBuilder(db, asr_client=speech, settings=Settings(ocr_enabled=False))
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await builder.build(media)
+        tools = MediaToolsService(db, asr_client=speech)
+        assert await tools.execute_transcription(media) == "part 0\n\npart 1"
+        assert speech.calls == ["0", "1", "1"]
+        changed = MediaToolsService(db, asr_client=speech, settings=Settings(asr_model="other"))
+        await changed.execute_transcription(media)
+        assert speech.calls == ["0", "1", "1", "0", "1"]
+        cache = storage.root / "asr-cache" / str(media.id)
+        for path in cache.iterdir():
+            os.utime(path, (100, 100))
+        await AnalysisWorker().cleanup_uploads()
+        assert not list(cache.glob("*"))
+        await tools.execute_transcription(media)
+        assert len(speech.calls) == 7
+        await MediaService(db).delete_media(user.id, media.id)
+        assert not list(cache.glob("*"))

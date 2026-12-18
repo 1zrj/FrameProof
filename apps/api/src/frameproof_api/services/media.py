@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import mimetypes
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from frameproof_api.config import Settings, get_settings
 from frameproof_api.errors import AppError
 from frameproof_api.models.media import MediaFile, VideoSegment
+from frameproof_api.services.pipeline.asr_cache import clear_asr_cache
 from frameproof_api.services.pipeline.ffmpeg import probe_duration_ms
 from frameproof_api.services.storage import LocalStorageBackend, StorageBackend, get_storage
 
@@ -220,6 +222,8 @@ class MediaService:
         await self.db.delete(media)
         await self.db.commit()
 
+        if isinstance(self.storage, LocalStorageBackend):
+            await asyncio.to_thread(clear_asr_cache, self.storage.root, media_id=media_id, ttl=0)
         for key in keys_to_delete:
             if not key.startswith("#"):
                 await self.storage.delete(key)
