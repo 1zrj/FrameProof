@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     retrieval_model_timeout_seconds: PositiveFloat = 6
     retrieval_mmr_weight: float = Field(default=0.7, ge=0.0, le=1.0)
     retrieval_neighbors: int = Field(default=1, ge=0, le=2)
+    followup_vision_model: str = ""
     llm_timeout_seconds: int = 180
     agent_max_rounds: int = 2
     agent_max_duration_seconds: int = 180

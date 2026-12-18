@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 
 import { ApiError, api } from "@/lib/api";
+import { followUpSources } from "@/lib/followUpSources";
 import { preferredJob } from "@/lib/recovery";
 import {
   DEMO_EVIDENCE_DETAILS,
@@ -451,7 +452,7 @@ export function AgentDrawer({
           id: `demo-${Date.now()}`,
           question: q,
           answer: `（Demo 模拟回答）已调用 \`searchEvidence\` 检索到相关片段 [01:12] 与 [06:18]，可点击时间戳核验原文。`,
-          citations_json: [{ start_ms: 60_000, source: "ASR+OCR" }],
+          citations_json: [{ start_ms: 72_000, source: "ASR" }, { start_ms: 378_000, source: "OCR" }],
           created_at: new Date().toISOString(),
         },
       ]);
@@ -954,7 +955,7 @@ export function AgentDrawer({
               <div className="space-y-3 rounded-2xl border border-border bg-bg p-4">
                 <div className="flex items-center gap-2 text-xs font-semibold text-text">
                   <MessageSquare className="h-4 w-4 text-accent" />
-                  围绕当前视频继续追问（支持 searchEvidence 工具检索）
+                  围绕当前视频继续追问
                 </div>
 
                 {followUps.length > 0 && (
@@ -966,6 +967,23 @@ export function AgentDrawer({
                       >
                         <p className="text-xs font-semibold text-accent">Q: {msg.question}</p>
                         <SafeMarkdown markdown={msg.answer} onSeek={seekVideo} />
+                        {msg.citations_json.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5" aria-label="回答引用的证据">
+                            {followUpSources(msg.citations_json).map(({ ms, label, snippet }) => (
+                              <button
+                                key={ms}
+                                type="button"
+                                onClick={() => seekVideo(ms / 1000)}
+                                title={snippet || `跳转到 ${formatMs(ms)}`}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-bg px-2 py-1 text-xs text-text-muted transition hover:border-accent hover:text-accent"
+                              >
+                                <Play className="h-3 w-3" aria-hidden />
+                                <span className="font-mono">{formatMs(ms)}</span>
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -991,7 +1009,7 @@ export function AgentDrawer({
                         void handleAskFollowUp();
                       }
                     }}
-                    placeholder="例如：第 6 分钟提到的索引语法具体是怎么写的？（Ctrl/⌘ + Enter 发送）"
+                    placeholder="试试追问“第二个方案有什么优势？”或“对比第 2 分钟和第 6 分钟的内容”（Ctrl/⌘ + Enter 发送）"
                     className="flex-1 rounded-xl border border-border-input bg-surface p-2.5 text-xs text-text placeholder:text-text-muted/60 focus:border-accent"
                   />
                   <button

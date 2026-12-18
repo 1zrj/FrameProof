@@ -127,7 +127,7 @@ export const DEMO_FOLLOWUPS: FollowUpMessageOut[] = [
     question: "HNSW 建索引的 SQL 语句是在第几分钟出现的？",
     answer:
       "出现在 [06:18] 的画面 PPT 中，完整语法为：\n\n```sql\nCREATE INDEX USING hnsw (embedding vector_cosine_ops);\n```",
-    citations_json: [{ start_ms: 360_000, source: "OCR" }],
+    citations_json: [{ start_ms: 378_000, source: "OCR" }],
     created_at: new Date().toISOString(),
   },
 ];

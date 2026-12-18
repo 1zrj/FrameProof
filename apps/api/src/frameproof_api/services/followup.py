@@ -10,8 +10,9 @@ from frameproof_api.errors import AppError
 from frameproof_api.models.analysis import AnalysisJob
 from frameproof_api.models.media import VideoSegment
 from frameproof_api.models.rag import AgentFeedback, FollowUpMessage
-from frameproof_api.schemas.analysis import AnalysisMode, EvidenceHitOut
+from frameproof_api.schemas.analysis import AnalysisMode
 from frameproof_api.services.agent import LlmClient, OpenAICompatibleLlmClient
+from frameproof_api.services.agent.followup_tools import FollowUpTools
 from frameproof_api.services.jobs import compute_goal_digest
 from frameproof_api.services.media import MediaService
 from frameproof_api.services.retrieval import (
@@ -22,7 +23,7 @@ from frameproof_api.services.retrieval import (
 
 
 class FollowUpService:
-    """Multi-turn Q&A over a video with 10-turn PG history and `searchEvidence` tool calling."""
+    """Bind the tools and last ten turns to one owned video and analysis goal."""
 
     def __init__(
         self,
@@ -101,8 +102,13 @@ class FollowUpService:
             settings=self.settings,
         )
 
-        async def search_fn(q: str) -> list[EvidenceHitOut]:
-            return await retrieval.search_evidence(media_id, q, limit=5)
+        trace = (latest_job.trace_json or {}) if latest_job else {}
+        tools = FollowUpTools(
+            self.db,
+            media_id,
+            retrieval,
+            chapters=trace.get("video_index", {}).get("chapters", []),
+        )
 
         answer, citations = await self.llm_client.follow_up_with_tools(
             goal=goal.strip(),
@@ -110,7 +116,7 @@ class FollowUpService:
             report_markdown=report_md,
             history=history,
             question=question.strip(),
-            search_fn=search_fn,
+            search_fn=tools,
         )
 
         row = FollowUpMessage(
@@ -143,10 +149,10 @@ class FollowUpService:
                 FollowUpMessage.user_id == user_id,
                 FollowUpMessage.goal_digest == digest,
             )
-            .order_by(FollowUpMessage.created_at.asc())
+            .order_by(FollowUpMessage.created_at.desc())
             .limit(50)
         )
-        return list((await self.db.scalars(stmt)).all())
+        return list(reversed((await self.db.scalars(stmt)).all()))
 
 
 class FeedbackService:

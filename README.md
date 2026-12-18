@@ -23,6 +23,7 @@ Upload a video or paste a link, choose an analysis mode (General, Learning, Revi
 - [x] **Step 7** Worker crash recovery, scheduled temporary-file cleanup, resumable ASR and analysis history
 - [x] **Step 8.1** Adaptive video indexing with versioned five-minute summaries, recursive outlines and chapter navigation
 - [x] **Step 8.2** Multi-query evidence search with BM25, pgvector, reciprocal rank fusion, reranking and diversity selection
+- [x] **Step 8.7** Multi-turn questions with reference resolution, seven video tools and clickable evidence sources
 
 ## Adaptive video index
 
@@ -66,6 +67,24 @@ With a configured API key, each analysis run, evidence search request or follow-
 | `RETRIEVAL_MODEL_TIMEOUT_SECONDS` | 6 | Timeout per rewrite, rerank or embedding request. |
 | `RETRIEVAL_MMR_WEIGHT` | 0.7 | Relevance weight. Use 1 for relevance alone. |
 | `RETRIEVAL_NEIGHBORS` | 1 | Contiguous segments to include on each side of focused analysis hits. Use 0 to disable. |
+
+## Multi-turn questions
+
+Step 8.7 works directly on Step 8.2 and uses the existing schema. In the report drawer, ask about a detail, then try a follow-up such as “What advantage does the second model have?” The agent uses the most recent ten turns for the same user, video, goal and mode. With history, it makes one additional text-model request to resolve references and searches the video again. If rewriting fails, retrieval uses the original question. The history preserves the user's wording.
+
+| Tool | Scope |
+| --- | --- |
+| `searchEvidence` | Search original transcript and on-screen text with the Step 8.2 retriever. |
+| `getSegmentDetail` | Read a segment at a given time. Long segments support pagination. |
+| `getChapterSummary` | Navigate by chapter or a five-minute window using cached summaries or local excerpts. Summaries cannot supply citations. |
+| `inspectFrame` | Locate the nearest saved keyframe in the requested segment and return segment-level OCR. Optional image inspection is described below. |
+| `searchVisualEvidence` | Search OCR only. Objects without recognized text are outside this search. |
+| `compareSegments` | Supply two time-aligned excerpts for a side-by-side comparison. |
+| `verifyClaim` | Check for verbatim mentions in ASR or OCR. Otherwise return related passages marked as insufficient. A mention alone cannot establish factual truth. |
+
+The agent has three tool rounds and six tool calls per turn, including the initial history-based lookup. The server checks cited times against evidence returned in that turn. A final response without any valid citation falls back to a request for more detail. Click an evidence source under an answer to jump to its timestamp. Timestamp validation does not establish that every statement follows from its cited source.
+
+`FOLLOWUP_VISION_MODEL` defaults to empty. To enable image inspection, set it to a vision-capable chat model available at the configured `LLM_BASE_URL` and restart the API. Only an `inspectFrame` call can send images, up to two distinct resized JPEGs per turn, using `LLM_API_KEY`. This may incur extra charges. Image descriptions are labeled separately from OCR. Missing frames and unavailable image models fall back to segment OCR when available. The agent never uploads the entire video for a question.
 
 ## Recovery and retention
 

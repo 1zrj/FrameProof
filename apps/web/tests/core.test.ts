@@ -93,3 +93,18 @@ test("restore prioritizes live jobs and preserves revision timing and report con
   assert.equal(taskSnapshot(live).resultMarkdown, null);
   assert.equal(taskSnapshot(report).resultMarkdown, "新版报告");
 });
+
+
+test("follow-up evidence links accept legacy citations and deduplicate valid times", async () => {
+  const { followUpSources } = await import("../src/lib/followUpSources.ts");
+  const sources = followUpSources([
+    { start_ms: 0, source: "ASR" },
+    { start_ms: 65_000, source: "FRAME", snippet: "蓝色背景" },
+    { start_ms: 65_000, source: "FRAME" },
+    { start_ms: 72_000, source: "OCR", snippet: "Beta" },
+    { start_ms: -1 }, { start_ms: "1000" }, { start_ms: 10, source: "unknown" },
+  ]);
+  assert.deepEqual(sources.map((c) => [c.ms, c.label, c.snippet]), [
+    [0, "语音", ""], [65_000, "画面解读", "蓝色背景"], [72_000, "画面文字", "Beta"],
+  ]);
+});
