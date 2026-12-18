@@ -114,6 +114,7 @@ class AgentLoopRunner:
         mode: AnalysisMode,
         initial_segments: Sequence[VideoSegment],
         all_segments: Sequence[VideoSegment],
+        navigation: str | None = None,
         existing_plan: AgentPlan | None = None,
         existing_draft: AnalysisResultPayload | None = None,
         on_stage: StageCallback | None = None,
@@ -141,7 +142,7 @@ class AgentLoopRunner:
                 plan, plan_tokens = await self.llm_client.plan_analysis(
                     goal=goal,
                     mode=mode,
-                    context_text=context_text,
+                    context_text=navigation or context_text,
                 )
                 total_tokens += plan_tokens
             except Exception as exc:

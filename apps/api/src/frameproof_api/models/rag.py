@@ -64,6 +64,21 @@ class VideoChunk(Base):
     )
 
 
+class VideoIndexNode(Base):
+    __tablename__ = "video_index_nodes"
+    __table_args__ = (CheckConstraint("level IN ('L2', 'REDUCE', 'L3')"),)
+
+    media_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("media_files.id", ondelete="CASCADE"), primary_key=True
+    )
+    cache_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    level: Mapped[str] = mapped_column(Text)
+    model: Mapped[str] = mapped_column(Text)
+    prompt_version: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class FollowUpMessage(Base):
     """Multi-turn Q&A history anchored to a (media_id, goal_digest) session."""
 

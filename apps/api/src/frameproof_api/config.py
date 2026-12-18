@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import PositiveFloat
+from pydantic import Field, PositiveFloat
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve repo root .env whether invoked from repo root or apps/api
@@ -53,6 +53,12 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-ai/DeepSeek-V3.2"
     embedding_model: str = "BAAI/bge-m3"
     embedding_dim: int = 1024
+    index_prompt_version: str = Field(default="v1", min_length=1)
+    index_concurrency: int = Field(default=3, ge=1, le=12)
+    index_input_tokens: int = Field(default=6000, ge=1536)
+    index_max_children: int = Field(default=10, ge=2, le=32)
+    index_timeout_seconds: PositiveFloat = 180
+    index_enabled: bool = True
     llm_timeout_seconds: int = 180
     agent_max_rounds: int = 2
     agent_max_duration_seconds: int = 180

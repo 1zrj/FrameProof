@@ -119,6 +119,18 @@ CREATE INDEX idx_video_chunks_embedding_hnsw
   ON video_chunks USING hnsw (embedding vector_cosine_ops)
   WHERE embedding IS NOT NULL;
 
+-- Versioned summaries for navigation and planning, linked to L1 by segment start times.
+CREATE TABLE video_index_nodes (
+  media_id uuid NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+  cache_key text NOT NULL,
+  level text NOT NULL CHECK (level IN ('L2', 'REDUCE', 'L3')),
+  model text NOT NULL,
+  prompt_version text NOT NULL,
+  payload jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (media_id, cache_key)
+);
+
 -- 7. Unified Analysis Jobs (Transactional Outbox + SKIP LOCKED Queue + Checkpoint + DLQ)
 CREATE TABLE analysis_jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

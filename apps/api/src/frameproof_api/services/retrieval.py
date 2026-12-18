@@ -5,11 +5,11 @@ import math
 import re
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Protocol
 
 from openai import AsyncOpenAI
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from frameproof_api.config import Settings, get_settings
@@ -17,11 +17,11 @@ from frameproof_api.errors import AppError
 from frameproof_api.models.media import VideoSegment
 from frameproof_api.models.rag import VideoChunk
 from frameproof_api.schemas.analysis import EvidenceDetailOut, EvidenceHitOut, EvidenceSource
+from frameproof_api.schemas.video_index import IndexNode, VideoIndex
+from frameproof_api.services.video_index import CHUNK_WINDOW_MS, IndexBuilder, estimate_tokens
 
 logger = logging.getLogger(__name__)
 
-CHUNK_WINDOW_MS = 5 * 60_000  # 5-minute hierarchical chunks
-SHORT_VIDEO_THRESHOLD_MS = 5 * 60_000
 MAX_CONTEXT_CHARS = 24_000
 TOP_K_CHUNKS = 3
 
@@ -113,45 +113,6 @@ def cosine_similarity(vec_a: Sequence[float] | None, vec_b: Sequence[float] | No
     return max(0.0, dot / (norm_a * norm_b))
 
 
-@dataclass(frozen=True, slots=True)
-class _ChunkDraft:
-    start_ms: int
-    end_ms: int
-    summary: str
-    keywords: list[str]
-
-
-def build_chunk_drafts(segments: Sequence[VideoSegment]) -> list[_ChunkDraft]:
-    """Group 60s segments into 5-minute hierarchical chunks with compact summaries & keywords."""
-    buckets: dict[int, list[VideoSegment]] = {}
-    for seg in segments:
-        bucket_start = (seg.start_ms // CHUNK_WINDOW_MS) * CHUNK_WINDOW_MS
-        buckets.setdefault(bucket_start, []).append(seg)
-
-    drafts: list[_ChunkDraft] = []
-    for start_ms in sorted(buckets):
-        group = sorted(buckets[start_ms], key=lambda s: s.start_ms)
-        end_ms = max(s.end_ms for s in group)
-        raw_parts: list[str] = []
-        for s in group:
-            if s.transcript:
-                raw_parts.append(s.transcript)
-            if s.ocr_texts:
-                raw_parts.append(" ".join(s.ocr_texts))
-        combined = " ".join(raw_parts).strip()
-        summary = combined[:480]
-        keywords = tokenize_query(combined)[:16]
-        drafts.append(
-            _ChunkDraft(
-                start_ms=start_ms,
-                end_ms=end_ms,
-                summary=summary,
-                keywords=keywords,
-            )
-        )
-    return drafts
-
-
 def _segment_source(seg: VideoSegment) -> EvidenceSource:
     has_asr = bool((seg.transcript or "").strip())
     has_ocr = bool(seg.ocr_texts)
@@ -162,14 +123,84 @@ def _segment_source(seg: VideoSegment) -> EvidenceSource:
     return "ASR"
 
 
-def _make_snippet(seg: VideoSegment, max_len: int = 180) -> str:
-    parts: list[str] = []
-    if seg.transcript and seg.transcript.strip():
-        parts.append(seg.transcript.strip())
+def _make_snippet(seg: VideoSegment, query: str, max_len: int = 180) -> str:
+    parts = [seg.transcript or ""]
     if seg.ocr_texts:
-        parts.append("[画面] " + " / ".join(seg.ocr_texts[:2]))
+        parts.append("[画面] " + " / ".join(seg.ocr_texts))
     text = " ".join(parts).strip()
-    return text[:max_len] + ("…" if len(text) > max_len else "")
+    pos = text.lower().find(query.strip().lower())
+    if pos < 0:
+        pos = next((text.lower().find(t) for t in tokenize_query(query) if t in text.lower()), 0)
+    start = max(0, pos - max_len // 3)
+    return (
+        ("…" if start else "")
+        + text[start : start + max_len]
+        + ("…" if len(text) > start + max_len else "")
+    )
+
+
+def _raw_excerpt(seg: VideoSegment, query: str, limit: int) -> VideoSegment:
+    """Keep a contiguous extract from the matching modality, without modifying ORM data."""
+    sources = [seg.transcript or "", *(seg.ocr_texts or [])]
+    terms = tokenize_query(query)
+
+    def relevance(i: int) -> tuple[bool, float, int]:
+        text = sources[i]
+        return (
+            bool(query) and query.lower() in text.lower(),
+            lexical_score(terms, text),
+            len(text),
+        )
+
+    channel = max(range(len(sources)), key=relevance)
+    text = sources[channel]
+    lowered = text.lower()
+    hit = lowered.find(query.lower())
+    if hit < 0:
+        hit = next((lowered.find(t) for t in terms if t in lowered), 0)
+    start = max(0, min(len(text) - limit, hit - limit // 3))
+    excerpt = text[start : start + limit]
+    return VideoSegment(
+        id=seg.id,
+        media_id=seg.media_id,
+        start_ms=seg.start_ms,
+        end_ms=seg.end_ms,
+        transcript=excerpt if channel == 0 else "",
+        ocr_texts=[excerpt] if channel else [],
+        evidence_frames=seg.evidence_frames,
+    )
+
+
+def _spread(items: Sequence[int]) -> list[int]:
+    """Even with a small evidence budget, include the edges and then fill the largest gaps."""
+    if len(items) < 3:
+        return list(items)
+    result = [items[0], items[-1]]
+    spans = [(0, len(items) - 1)]
+    for left, right in spans:
+        if right - left > 1:
+            mid = (left + right) // 2
+            result.append(items[mid])
+            spans.extend(((left, mid), (mid, right)))
+    return result
+
+
+def _coverage_order(ranked: list[VideoSegment], index: VideoIndex) -> list[VideoSegment]:
+    best = {}
+    by_time = {}
+    for seg in ranked:
+        best.setdefault(seg.start_ms // CHUNK_WINDOW_MS * CHUNK_WINDOW_MS, seg)
+        by_time[seg.start_ms] = seg
+    # Reserve one high-ranked L1 source per chapter, then fill in uncovered windows.
+    chapter_of = {s: ch.start_ms for ch in index.chapters for s in ch.segment_starts}
+    chapter_best = {}
+    for seg in ranked:
+        chapter_best.setdefault(chapter_of[seg.start_ms], seg)
+    picks = [by_time[min(by_time)], by_time[max(by_time)]]
+    covered = {chapter_of[s.start_ms] for s in picks}
+    picks += [chapter_best[t] for t in _spread(sorted(chapter_best)) if t not in covered]
+    picks += [best[t] for t in _spread(sorted(best))]
+    return list({s.start_ms: s for s in picks + ranked}.values())
 
 
 class HybridRetrievalService:
@@ -190,55 +221,66 @@ class HybridRetrievalService:
         self,
         media_id: uuid.UUID,
         segments: Sequence[VideoSegment],
+        windows: Sequence[IndexNode] = (),
     ) -> list[VideoChunk]:
         if not segments:
             return []
+        if not windows:
+            # Interactive search can reuse the semantic cache without generating summaries.
+            windows = await IndexBuilder(self.db, media_id, self.settings, None).local(
+                segments, generate=False
+            )
         model_name = self.settings.embedding_model
-        existing = list(
-            (
-                await self.db.scalars(
-                    select(VideoChunk)
-                    .where(
-                        VideoChunk.media_id == media_id,
-                        VideoChunk.embedding_model == model_name,
-                    )
-                    .order_by(VideoChunk.start_ms.asc())
-                )
-            ).all()
+        stmt = (
+            select(VideoChunk)
+            .where(
+                VideoChunk.media_id == media_id,
+                VideoChunk.embedding_model == model_name,
+                VideoChunk.start_ms.in_([w.start_ms for w in windows]),
+            )
+            .order_by(VideoChunk.start_ms)
         )
-        if existing:
-            return existing
-
-        drafts = build_chunk_drafts(segments)
-        rows: list[VideoChunk] = []
-        for draft in drafts:
-            embed_input = f"{draft.summary}\n{' '.join(draft.keywords)}".strip()
-            vec = await self.embedder.embed(embed_input)
-            rows.append(
-                VideoChunk(
+        existing = {row.start_ms: row for row in (await self.db.scalars(stmt)).all()}
+        changes = []
+        for window in windows:
+            old = existing.get(window.start_ms)
+            summary = window.summary if window.fallback else f"{window.title} — {window.summary}"
+            keywords = window.keywords or tokenize_query(summary)[:16]
+            if (
+                old
+                and old.summary == summary
+                and old.keywords == keywords
+                and old.end_ms == window.end_ms
+            ):
+                continue
+            vec = await self.embedder.embed(f"{summary}\n{' '.join(keywords)}")
+            changes.append(
+                dict(
                     media_id=media_id,
-                    start_ms=draft.start_ms,
-                    end_ms=draft.end_ms,
-                    summary=draft.summary,
-                    keywords=draft.keywords,
+                    start_ms=window.start_ms,
+                    end_ms=window.end_ms,
+                    summary=summary,
+                    keywords=keywords,
                     embedding_model=model_name,
                     embedding=vec,
                 )
             )
-        self.db.add_all(rows)
-        await self.db.commit()
-        return list(
-            (
-                await self.db.scalars(
-                    select(VideoChunk)
-                    .where(
-                        VideoChunk.media_id == media_id,
-                        VideoChunk.embedding_model == model_name,
-                    )
-                    .order_by(VideoChunk.start_ms.asc())
+        if changes:
+            upsert = insert(VideoChunk).values(changes)
+            await self.db.execute(
+                upsert.on_conflict_do_update(
+                    index_elements=["media_id", "start_ms", "embedding_model"],
+                    set_={
+                        k: getattr(upsert.excluded, k)
+                        for k in ("end_ms", "summary", "keywords", "embedding")
+                    },
                 )
-            ).all()
-        )
+            )
+            await self.db.commit()
+            return list(
+                (await self.db.scalars(stmt.execution_options(populate_existing=True))).all()
+            )
+        return list(existing.values())
 
     async def select_segments_for_goal(
         self,
@@ -246,18 +288,27 @@ class HybridRetrievalService:
         segments: Sequence[VideoSegment],
         query: str,
         *,
+        index: VideoIndex | None = None,
         max_chars: int = MAX_CONTEXT_CHARS,
     ) -> list[VideoSegment]:
         if not segments:
             return []
         ordered = sorted(segments, key=lambda s: s.start_ms)
-        if ordered[-1].end_ms <= SHORT_VIDEO_THRESHOLD_MS:
-            return self._trim_to_char_budget(ordered, max_chars=max_chars)
+        if not (index and index.windows):
+            direct = self._trim_to_char_budget(ordered, max_chars=max_chars, query=query)
+            if len(direct) == len(ordered):
+                return direct
 
-        chunks = await self.ensure_chunks(media_id, ordered)
+        chunks = await self.ensure_chunks(media_id, ordered, index.windows if index else ())
         scored_segments = await self._score_segments(media_id, ordered, chunks, query)
+        if index and index.windows:
+            # Break ties within a window using validated L1 pointers, never the generated fact text.
+            anchors = {fact.segment_start_ms for w in index.windows for fact in w.key_facts}
+            scored_segments.sort(key=lambda pair: (-pair[1], pair[0].start_ms not in anchors))
         selected = [seg for seg, _ in scored_segments]
-        trimmed = self._trim_to_char_budget(selected, max_chars=max_chars)
+        if index and index.chapters:
+            selected = _coverage_order(selected, index)
+        trimmed = self._trim_to_char_budget(selected, max_chars=max_chars, query=query)
         return sorted(trimmed, key=lambda s: s.start_ms)
 
     async def refine_for_critique(
@@ -291,8 +342,16 @@ class HybridRetrievalService:
             for seg in extra:
                 chosen[seg.start_ms] = seg
 
-        merged = sorted(chosen.values(), key=lambda s: s.start_ms)
-        return self._trim_to_char_budget(merged, max_chars=max_chars)
+        # Preserve targeted evidence even when a long opening fills the context.
+        merged = sorted(
+            chosen.values(),
+            key=lambda s: (
+                not any(s.start_ms <= ts < s.end_ms for ts in required_timestamps),
+                s in prior_segments,
+            ),
+        )
+        kept = self._trim_to_char_budget(merged, max_chars=max_chars, query=goal)
+        return sorted(kept, key=lambda s: s.start_ms)
 
     async def search_evidence(
         self,
@@ -326,7 +385,7 @@ class HybridRetrievalService:
                     end_ms=seg.end_ms,
                     source=_segment_source(seg),
                     score=round(score, 4),
-                    snippet=_make_snippet(seg),
+                    snippet=_make_snippet(seg, query),
                 )
             )
             if len(hits) >= limit:
@@ -373,6 +432,7 @@ class HybridRetrievalService:
                     select(VideoChunk.id, distance_expr.label("dist"))
                     .where(
                         VideoChunk.media_id == media_id,
+                        VideoChunk.id.in_([c.id for c in chunks]),
                         VideoChunk.embedding.is_not(None),
                     )
                     .order_by(distance_expr.asc())
@@ -417,6 +477,8 @@ class HybridRetrievalService:
             asr_lex = lexical_score(terms, seg.transcript or "")
             ocr_lex = lexical_score(terms, " ".join(seg.ocr_texts or []))
             final = 0.55 * c_score + 0.25 * asr_lex + 0.20 * ocr_lex
+            # A direct L1 hit survives even if its parent summary omitted the detail.
+            final = max(final, 0.8 * max(asr_lex, ocr_lex))
             scored_segs.append((seg, final))
 
         scored_segs.sort(key=lambda pair: (-pair[1], pair[0].start_ms))
@@ -427,13 +489,24 @@ class HybridRetrievalService:
         segments: Sequence[VideoSegment],
         *,
         max_chars: int,
+        query: str,
     ) -> list[VideoSegment]:
         kept: list[VideoSegment] = []
         used = 0
+        used_tokens = 0
+        slots = max(1, min(3, len(segments)))
+        token_limit = self.settings.index_input_tokens
         for seg in segments:
-            seg_len = len(seg.transcript or "") + sum(len(t) for t in (seg.ocr_texts or [])) + 48
-            if used + seg_len > max_chars and kept:
-                break
+            text = (seg.transcript or "") + " | ".join(seg.ocr_texts or [])
+            seg_len = len(text) + 96
+            cost = estimate_tokens(text) + 40
+            if seg_len > max_chars or cost > token_limit:
+                limit = max(1, min(max_chars // slots - 96, token_limit // slots - 40))
+                seg = _raw_excerpt(seg, query, limit)
+                seg_len, cost = limit + 96, limit + 40
+            if kept and (used + seg_len > max_chars or used_tokens + cost > token_limit):
+                continue
             kept.append(seg)
             used += seg_len
+            used_tokens += cost
         return kept

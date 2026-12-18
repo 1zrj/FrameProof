@@ -41,6 +41,7 @@ from frameproof_api.services.pipeline.asr_cache import clear_asr_cache
 from frameproof_api.services.retrieval import EmbeddingClient, HybridRetrievalService
 from frameproof_api.services.uploads import ChunkUploadService
 from frameproof_api.services.url_import import UrlImportService
+from frameproof_api.services.video_index import IndexBuilder, index_trace, planning_context
 
 logger = logging.getLogger(__name__)
 
@@ -549,7 +550,18 @@ class AnalysisWorker:
                 stage_durations["VIDEO_CONTEXT"] = int((time.perf_counter() - t0) * 1000)
                 await self._advance_stage(db, job, "CONTEXT_COMPLETED")
 
-                # Stage 2: Long-video 5-minute chunking & pgvector hybrid retrieval
+                # Build navigation separately from the L1 evidence supplied to the executor.
+                await self._advance_stage(db, job, "VIDEO_INDEX")
+                t_index = time.perf_counter()
+                builder = IndexBuilder(
+                    db,
+                    media.id,
+                    self.settings,
+                    self.llm_client if hasattr(self.llm_client, "summarize_index") else None,
+                )
+                index = await builder.build(all_segments, job.goal)
+                stage_durations["VIDEO_INDEX"] = int((time.perf_counter() - t_index) * 1000)
+
                 await self._advance_stage(db, job, "RETRIEVAL")
                 t_ret = time.perf_counter()
                 retrieval = HybridRetrievalService(
@@ -561,17 +573,14 @@ class AnalysisWorker:
                     media.id,
                     all_segments,
                     job.goal,
+                    index=index,
                 )
                 stage_durations["RETRIEVAL"] = int((time.perf_counter() - t_ret) * 1000)
 
                 # Stage 3: Bounded 2-round Planner -> Executor -> Critic AgentLoop
-                existing_plan = (
-                    AgentPlan.model_validate(job.plan_json) if job.plan_json else None
-                )
+                existing_plan = AgentPlan.model_validate(job.plan_json) if job.plan_json else None
                 existing_draft = (
-                    AnalysisResultPayload.model_validate(job.draft_json)
-                    if job.draft_json
-                    else None
+                    AnalysisResultPayload.model_validate(job.draft_json) if job.draft_json else None
                 )
 
                 async def on_stage(stage: str, extra: dict[str, object] | None) -> None:
@@ -608,6 +617,7 @@ class AnalysisWorker:
                     mode=job.mode,  # type: ignore[arg-type]
                     initial_segments=selected_segments,
                     all_segments=all_segments,
+                    navigation=planning_context(index),
                     existing_plan=existing_plan,
                     existing_draft=existing_draft,
                     on_stage=on_stage,
@@ -626,7 +636,8 @@ class AnalysisWorker:
                 job.trace_json = {
                     "model": outcome.model,
                     "rounds": outcome.rounds_executed,
-                    "estimated_tokens": outcome.estimated_tokens,
+                    "estimated_tokens": outcome.estimated_tokens + builder.tokens,
+                    "video_index": index_trace(index, builder),
                     "json_retries": outcome.json_retries,
                     "stage_duration_ms": stage_durations,
                 }

@@ -21,6 +21,7 @@ from frameproof_api.schemas.analysis import (
     EvidenceHitOut,
     RouteModeResponse,
 )
+from frameproof_api.schemas.video_index import Summary
 from frameproof_api.services.agent.markdown_render import format_timestamp_ms
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -222,6 +223,36 @@ class OpenAICompatibleLlmClient:
             timeout=timeout_override or self.settings.llm_timeout_seconds,
             max_retries=0,
         )
+
+    async def summarize_index(self, level: str, source: str) -> tuple[Summary, int]:
+        instruction = (
+            "Summarize this chronological video window using all supplied ASR and OCR, "
+            "including the end. Preserve qualifications. For each key fact copy the exact "
+            "segment_start_ms of a supporting input. Use up to five facts."
+        )
+        contract = (
+            'Return only JSON in Chinese: {"title":"topic","summary":"200-300 Chinese chars",'
+            '"keywords":["concept"],"key_facts":[{"text":"fact","segment_start_ms":0}]}'
+        )
+        if level in ("REDUCE", "L3"):
+            instruction = (
+                "Synthesize the ordered child summaries into a coherent video outline. "
+                "Group adjacent topics. For every chapter copy its first child's start_ms. "
+                "Include the first child. Do not invent time boundaries or quote these summaries."
+            )
+            contract = (
+                'Return only JSON in Chinese: {"title":"topic","summary":"overview",'
+                '"keywords":["core concept"],"chapters":[{"title":"topic","start_ms":0}]}'
+            )
+        result, tokens, _ = await self._structured_chat(
+            [
+                {"role": "system", "content": f"{SYSTEM_POLICY}\n{instruction}\n{contract}"},
+                {"role": "user", "content": f"<VIDEO_CONTEXT>\n{source}\n</VIDEO_CONTEXT>"},
+            ],
+            Summary,
+            max_parse_retries=0,
+        )
+        return result, tokens
 
     async def route_mode(self, goal: str) -> RouteModeResponse:
         if self._client is None and not self.settings.llm_api_key:

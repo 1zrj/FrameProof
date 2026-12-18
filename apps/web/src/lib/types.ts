@@ -83,6 +83,15 @@ export interface VerificationReport {
 }
 
 export interface AnalysisTrace {
+  video_index?: {
+    level: "L1" | "L2" | "L3";
+    window_count: number;
+    cache_hits: number;
+    model_calls: number;
+    degraded: boolean;
+    overview?: string | null;
+    chapters: Array<{ title: string; start_ms: number; end_ms: number }>;
+  };
   model?: string;
   rounds?: number;
   estimated_tokens?: number;

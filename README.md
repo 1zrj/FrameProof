@@ -21,6 +21,30 @@ Upload a video or paste a link, choose an analysis mode (General, Learning, Revi
 - [x] **Step 5**: 2-round `Planner -> Executor -> Critic` + `AUTO` mode routing + `pgvector` HNSW hybrid retrieval + plan editor + follow-up Q&A (`searchEvidence` tool) + feedback & rate limiting
 - [x] **Step 6**: 5MB resumable chunked upload + SSRF-safe `yt-dlp` URL import + standalone ASR transcript & streaming MP3 audio + offline `/?demo` mode + admin failed-job replay
 - [x] **Step 7** Worker crash recovery, scheduled temporary-file cleanup, resumable ASR and analysis history
+- [x] **Step 8.1** Adaptive video indexing with versioned five-minute summaries, recursive outlines and chapter navigation
+
+## Adaptive video index
+
+Run `uv run alembic upgrade head` in `apps/api` before starting the updated API. Migration `0006_video_index` adds the `video_index_nodes` cache. Existing reports remain accessible. Start a new analysis goal or revise the plan to build an index for older media.
+
+| Layer | Contents and use |
+| --- | --- |
+| L1 | Original time-aligned ASR and OCR. The executor, critic, verifier and evidence viewer work from original excerpts. |
+| L2 | Five-minute windows with topics, summaries, keywords and key facts linked to L1 by segment start time. Dense windows are split and summarized in bounded batches. |
+| L3 | Global overview and chapters built from child summaries. Large inputs are recursively reduced. The server validates chapter boundaries and supplies the underlying L2 and L1 time ranges. |
+
+For a new goal, the worker uses local intent rules and an estimated input budget. A focused lookup or short input that fits the planner skips summary generation. For broader tasks, the worker builds L2 as needed. It adds L3 for multiple windows spanning past 30 minutes or exceeding the aggregation budget. The planner uses this navigation context. Raw evidence selection spreads across chapters and keeps a direct ASR/OCR retrieval path. The report drawer links chapters to playback. The job's `trace_json.video_index` records depth, coverage, degradation, cache hits and model usage.
+
+The initial build can incur extra model charges. Cache entries are scoped to one media record and keyed by source content, provider endpoint, model and prompt version. Changes rebuild affected branches on demand. Deleting media cascades to the cache. If summarization fails, the worker retains original excerpts or completed lower layers. Failed generations are retried on the next eligible build.
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `INDEX_ENABLED` | true | Enable new summary generation for analysis jobs. Evidence search alone never triggers it. |
+| `INDEX_PROMPT_VERSION` | v1 | Bump when changing summarization instructions. |
+| `INDEX_INPUT_TOKENS` | 6000 | Estimated content budget per summary request and for selected raw evidence. Excludes prompt overhead and output. |
+| `INDEX_MAX_CHILDREN` | 10 | Maximum items merged per request. |
+| `INDEX_CONCURRENCY` | 3 | Maximum concurrent local windows per build. |
+| `INDEX_TIMEOUT_SECONDS` | 180 | Shared time budget for summary generation, separate from the agent loop. |
 
 ## Recovery and retention
 

@@ -26,6 +26,7 @@ _STAGE_MESSAGES: dict[str, str] = {
     "TRANSCRIBING": "正在执行全视频语音转文字（ASR）…",
     "VIDEO_CONTEXT": "正在解析视频音轨与关键帧画面…",
     "CONTEXT_COMPLETED": "多模态视频上下文已就绪",
+    "VIDEO_INDEX": "正在准备章节索引与分层摘要…",
     "RETRIEVAL": "正在执行 5 分钟分块与 pgvector 混合证据检索…",
     "PLAN_COMPLETED": "Planner 执行计划已生成",
     "EXECUTOR_STARTED": "Executor 正在生成结构化分析结论…",

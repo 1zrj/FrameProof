@@ -38,6 +38,7 @@ import {
   type AgentPlan,
   type AnalysisJobOut,
   type AnalysisMode,
+  type AnalysisTrace,
   type EvidenceDetailOut,
   type EvidenceHitOut,
   type FollowUpMessageOut,
@@ -89,6 +90,7 @@ interface AgentDrawerProps {
 }
 
 const STAGE_LABELS: Record<string, string> = {
+  VIDEO_INDEX: "分层索引",
   VIDEO_CONTEXT: "多模态解析",
   RETRIEVAL: "混合检索",
   PLANNER: "规划",
@@ -101,6 +103,39 @@ function formatMs(ms: number): string {
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function ChapterNavigation({ index, onSeek }: {
+  index?: AnalysisTrace["video_index"];
+  onSeek: (seconds: number) => void;
+}) {
+  if (!index?.chapters.length) return null;
+  return (
+    <details className="rounded-xl border border-border bg-bg px-4 py-3 text-xs">
+      <summary className="cursor-pointer font-medium text-text">
+        章节导航 · {index.chapters.length} 节
+        <span className="ml-2 text-text-muted">{index.level} · {index.window_count} 个分块</span>
+      </summary>
+      <p className="mt-3 text-text-muted">
+        {index.degraded ? "部分摘要生成失败，已保留分段导航。" : "摘要仅供定位，点击章节回到视频核对。"}
+      </p>
+      {index.overview && <p className="mt-2 leading-relaxed text-text">{index.overview}</p>}
+      <ol className="mt-2 max-h-56 space-y-1 overflow-y-auto">
+        {index.chapters.map((chapter) => (
+          <li key={chapter.start_ms}>
+            <button
+              type="button"
+              className="flex w-full items-baseline gap-3 rounded-lg px-2 py-2 text-left hover:bg-surface-2"
+              onClick={() => onSeek(chapter.start_ms / 1000)}
+            >
+              <span className="shrink-0 font-mono text-accent">{formatMs(chapter.start_ms)}</span>
+              <span className="break-words text-text">{chapter.title}</span>
+            </button>
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
 }
 
 export function AgentDrawer({
@@ -568,6 +603,7 @@ export function AgentDrawer({
                       返回当前任务
                     </button>
                   </div>
+                  <ChapterNavigation index={archive?.trace_json?.video_index} onSeek={seekVideo} />
                   {archiveError ? <p role="alert">无法加载报告，请重新选择。</p>
                     : archive?.result_json?.markdown
                       ? <SafeMarkdown markdown={archive.result_json.markdown} onSeek={seekVideo} />
@@ -716,6 +752,7 @@ export function AgentDrawer({
                 </div>
               </div>
 
+              <ChapterNavigation index={activeTask.trace?.video_index} onSeek={seekVideo} />
               {/* Collapsible Planner Inspector & Interactive Plan Editor */}
               {activeTask.plan?.tasks?.length ? (
                 <div className="rounded-xl border border-border bg-bg">
