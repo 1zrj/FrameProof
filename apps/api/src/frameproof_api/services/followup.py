@@ -133,6 +133,7 @@ class FollowUpService:
                 "calls": tools.calls,
                 "vision_calls": tools.vision_calls,
                 "query_count": retrieval.trace["query_count"],
+                "retrieval": retrieval.trace,
             },
         )
         self.db.add(row)

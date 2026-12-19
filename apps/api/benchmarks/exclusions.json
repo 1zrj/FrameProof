@@ -1,0 +1,12 @@
+{
+  "tutorialvqa": {
+    "tutorialvqa:19200:dev:6708856646648170bd44": "spot_check_not_question",
+    "tutorialvqa:4255:dev:6fd326c304145e12e2ab": "spot_check_wrong_span",
+    "tutorialvqa:4255:dev:a7d577485eb68073cadb": "spot_check_insufficient_text",
+    "tutorialvqa:4255:dev:541a4d869747bb377c4f": "spot_check_scope_mismatch"
+  },
+  "lecturebench": {
+    "lecturebench:mit_6042_lec04:dev:mit_6042_lec04_q027": "spot_check_incomplete_span",
+    "lecturebench:mit_6046_lec16:dev:mit_6046_lec16_q029": "spot_check_incomplete_span"
+  }
+}

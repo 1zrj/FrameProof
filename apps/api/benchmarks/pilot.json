@@ -1,0 +1,131 @@
+{
+  "tutorialvqa": {
+    "revision": "bdd8118f65684a2386f470dabeac4ea7d863104a",
+    "sampling": {
+      "max_per_video": 5,
+      "max_videos": 3,
+      "mode": "pilot",
+      "order": "prefer full quota, localization >5 candidates and distinct targets, seeded sha256, round robin by span/type",
+      "seed": 42,
+      "split": "dev"
+    },
+    "counts": {
+      "by_split": {
+        "dev": 15
+      },
+      "by_task": {
+        "localization": 15
+      },
+      "eligible": 2619,
+      "eligible_by_split": {
+        "dev": 275,
+        "test": 211,
+        "train": 2133
+      },
+      "input_cases": 6195,
+      "not_sampled": 2604,
+      "segments": 23,
+      "selected": 15,
+      "skipped": {
+        "conflicting_ranges": 24,
+        "duplicate_case_id": 73,
+        "invalid_question_or_indices": 2,
+        "spot_check_insufficient_text": 1,
+        "spot_check_not_question": 1,
+        "spot_check_scope_mismatch": 1,
+        "spot_check_wrong_span": 1,
+        "video_split_conflict": 3473
+      },
+      "videos": 3,
+      "warnings": {
+        "duplicate_candidate": 3
+      }
+    },
+    "video_ids": [
+      "tutorialvqa:14643",
+      "tutorialvqa:19196",
+      "tutorialvqa:4255"
+    ],
+    "case_ids": [
+      "tutorialvqa:14643:dev:0b9d4db0e4756437926b",
+      "tutorialvqa:14643:dev:5e141171fe1d3099390b",
+      "tutorialvqa:14643:dev:d475d8dd35af8596529c",
+      "tutorialvqa:14643:dev:e9e751fbe336aa980c12",
+      "tutorialvqa:14643:dev:ff9ceae1ec6d661ce149",
+      "tutorialvqa:19196:dev:5f5b3ef0a4df1b33a045",
+      "tutorialvqa:19196:dev:7c7877b63dbdba4adf32",
+      "tutorialvqa:19196:dev:c762fa5be58df6372ea2",
+      "tutorialvqa:19196:dev:cf1ae54ec1628dbb1a55",
+      "tutorialvqa:19196:dev:d067dbae7d67983fe82e",
+      "tutorialvqa:4255:dev:1cd1c5a73e0f758eb89d",
+      "tutorialvqa:4255:dev:1ffc1500b8117951a8a9",
+      "tutorialvqa:4255:dev:68ff41e4e968ed7cc9e4",
+      "tutorialvqa:4255:dev:994d6cb70f9b05f72776",
+      "tutorialvqa:4255:dev:b803e16adfbda6187eba"
+    ],
+    "sha256": {
+      "cases.jsonl": "d803351fa3e8178905e2ffcffc96fda4c63c77d53f5d82f96b1b8f295bda6060",
+      "issues.jsonl": "803a96b5a2755a07f63abc0dcf6fbc3a38ace0820330d291b087ae330de5ac6f",
+      "segments.jsonl": "5b8be0427ab56a9251a87291f7820337ebed54914cbbe0e841bc2c354df87d36"
+    }
+  },
+  "lecturebench": {
+    "revision": "213fc3c56c678d84c33e5b438e136959e6fcea0c",
+    "sampling": {
+      "max_per_video": 4,
+      "max_videos": 2,
+      "mode": "pilot",
+      "order": "prefer full quota, localization >5 candidates and distinct targets, seeded sha256, round robin by span/type",
+      "seed": 42,
+      "split": "dev"
+    },
+    "counts": {
+      "by_split": {
+        "dev": 8
+      },
+      "by_task": {
+        "multi-hop": 3,
+        "text": 2,
+        "unanswerable": 3
+      },
+      "eligible": 342,
+      "eligible_by_split": {
+        "dev": 298,
+        "test": 44
+      },
+      "input_cases": 808,
+      "not_sampled": 334,
+      "segments": 3008,
+      "selected": 8,
+      "skipped": {
+        "evidence_out_of_bounds": 10,
+        "requires_visual": 454,
+        "spot_check_incomplete_span": 2
+      },
+      "videos": 2,
+      "warnings": {
+        "captions_exceed_metadata_duration": 42,
+        "pair_count_mismatch": 1
+      }
+    },
+    "video_ids": [
+      "lecturebench:mit_6042_lec04",
+      "lecturebench:mit_6046_lec16"
+    ],
+    "case_ids": [
+      "lecturebench:mit_6042_lec04:dev:mit_6042_lec04_q011",
+      "lecturebench:mit_6042_lec04:dev:mit_6042_lec04_q025",
+      "lecturebench:mit_6042_lec04:dev:mit_6042_lec04_q028",
+      "lecturebench:mit_6042_lec04:dev:mit_6042_lec04_q030",
+      "lecturebench:mit_6046_lec16:dev:mit_6046_lec16_q015",
+      "lecturebench:mit_6046_lec16:dev:mit_6046_lec16_q026",
+      "lecturebench:mit_6046_lec16:dev:mit_6046_lec16_q028",
+      "lecturebench:mit_6046_lec16:dev:mit_6046_lec16_q030"
+    ],
+    "sha256": {
+      "cases.jsonl": "9a9daa5a9166caafe8332d2714abbd8f785536f250ecf6131c4597218ee99f7a",
+      "issues.jsonl": "2674585b89b6fff3c7523498133e67b6b8600ad9023715fa9219569bab7e4c6a",
+      "segments.jsonl": "839d9a8bdd8498f7b0c65d8600c548bb4ecd08c06e0da6e2fff17e4626f2d30c"
+    }
+  }
+}

@@ -25,6 +25,7 @@ Upload a video or paste a link, choose an analysis mode (General, Learning, Revi
 - [x] **Step 8.2** Multi-query evidence search with BM25, pgvector, reciprocal rank fusion, reranking and diversity selection
 - [x] **Step 8.7** Multi-turn questions with reference resolution, seven video tools and clickable evidence sources
 - [x] **Step 8.8** Quality diagnostics for current and archived reports, per-round evidence and follow-up tool activity
+- [ ] **Step 9** [Agent benchmark plan and handoff (中文)](./docs/step-9-benchmark.md) · Start with dataset adapters and retrieval evaluation.
 
 ## Adaptive video index
 
@@ -57,11 +58,22 @@ The retriever keeps the original question and can add complementary searches. Ea
 
 Focused analysis adds adjacent segments within the context budget. Overview tasks retain chapter coverage. The worker records query, route and candidate counts, reranking mode, degradation and estimated chat token usage in `trace_json.retrieval`.
 
-With a configured API key, each analysis run, evidence search request or follow-up turn can incur up to one additional rewrite and one rerank call, plus embedding costs. Repeated tool calls share the chat budget. Timeouts and invalid model output fall back to local query splitting or ranking. Missing window vectors are retried on a later request.
+The default `adaptive` strategy uses the stored media duration, falling back to the latest segment end time when duration is missing or zero. At 15 minutes or longer it preserves the full rewrite and LLM reranking path. Shorter videos use the following steps.
+
+1. Search once for simple questions. Request extra queries for comparisons, compound questions, multiple question marks or at least 25 whitespace-separated words. The rules recognize English and Chinese comparison and question cues.
+2. Rank the fused shortlist with BGE through `POST /rerank` at the configured LLM endpoint. Skip reranking when fewer than two candidates remain.
+3. Ask the LLM to review the BGE-ordered shortlist when the question meets the expansion criteria, BGE disagrees with the first fused hit, or the top two scores are close. For scores p ≥ q, a close result satisfies p(1−q) ≤ 3q(1−p). Run MMR on the final ranking.
+
+Each analysis run, evidence search request or follow-up turn shares a budget of one rewrite and one reranking pass across repeated calls. A short-video pass can include one BGE request and one LLM request, in addition to embedding costs. A failed BGE call falls back to LLM reranking of the fused candidates. A failed LLM review keeps the BGE order when available, otherwise the fused order. Failed rewrites use local splitting. Missing window vectors are retried on a later request.
+
+Analysis and follow-up traces include `retrieval.strategy` (`direct`, `local`, `cascade` or `full`), `bge_calls`, `bge_tokens`, `llm_rerank_calls` and the final `reranker`. For BGE calls, `gate` records `complex`, `disagree`, `close`, `skip` or `bge_failed`. BGE usage is separate from the chat token count.
 
 | Setting | Default | Purpose |
 | --- | ---: | --- |
 | `RETRIEVAL_USE_LLM` | true | Allow retrieval chat calls. Set to false to keep BM25, local query splitting, embeddings and MMR only. |
+| `RETRIEVAL_STRATEGY` | adaptive | Set to `full` to use the original flow at every duration, including providers without the rerank endpoint. |
+| `RETRIEVAL_LONG_VIDEO_MINUTES` | 15 | Positive duration threshold for full retrieval. |
+| `RETRIEVAL_BGE_MODEL` | BAAI/bge-reranker-v2-m3 | Dedicated short-video reranker using the existing `LLM_BASE_URL` and `LLM_API_KEY`. |
 | `RETRIEVAL_QUERY_LIMIT` | 3 | Maximum searches including the original. Use 1 to disable expansion. |
 | `RETRIEVAL_CANDIDATE_LIMIT` | 32 | Maximum segments per ranking and after fusion. |
 | `RETRIEVAL_RERANK_LIMIT` | 10 | Maximum raw excerpts sent together for reranking. |

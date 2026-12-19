@@ -16,12 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from frameproof_api.config import Settings, get_settings
 from frameproof_api.errors import AppError
-from frameproof_api.models.media import VideoSegment
+from frameproof_api.models.media import MediaFile, VideoSegment
 from frameproof_api.models.rag import VideoChunk
 from frameproof_api.schemas.analysis import EvidenceDetailOut, EvidenceHitOut, EvidenceSource
 from frameproof_api.schemas.video_index import IndexNode, VideoIndex
 from frameproof_api.services.agent.llm import OpenAICompatibleLlmClient
 from frameproof_api.services.ranking import CandidatePool, diversify, query_variants
+from frameproof_api.services.reranking import DedicatedReranker, gate, needs_multi
 from frameproof_api.services.video_index import CHUNK_WINDOW_MS, IndexBuilder, estimate_tokens
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,11 @@ class OpenAIEmbeddingClient:
         except Exception as exc:
             logger.warning("Embedding unavailable (%s)", type(exc).__name__)
             return None
+
+
+def _validate_order(order: Sequence[int], count: int) -> None:
+    if any(type(i) is not int for i in order) or sorted(order) != list(range(count)):
+        raise ValueError("Expected a complete permutation")
 
 
 def tokenize_query(text: str) -> list[str]:
@@ -216,6 +222,7 @@ class HybridRetrievalService:
         *,
         embedder: EmbeddingClient | None = None,
         model: RetrievalModel | None = None,
+        reranker: DedicatedReranker | None = None,
         settings: Settings | None = None,
     ) -> None:
         self.db = db
@@ -224,8 +231,19 @@ class HybridRetrievalService:
         self.model = model if self.settings.retrieval_use_llm else None
         if self.model is None and self.settings.retrieval_use_llm and self.settings.llm_api_key:
             self.model = OpenAICompatibleLlmClient(self.settings)
+        self.reranker = reranker
+        if self.reranker is None and isinstance(self.model, DedicatedReranker):
+            self.reranker = self.model
+        self._short_video = False
         self.trace: dict[str, Any] = {
+            "strategy": "direct",
+            "bge_calls": 0,
+            "bge_tokens": 0,
+            "llm_rerank_calls": 0,
             "query_count": 0,
+            "rewrite_count": 0,
+            "dense_queries": 0,
+            "dense_hits": 0,
             "candidate_count": 0,
             "route_count": 0,
             "model_calls": 0,
@@ -488,14 +506,27 @@ class HybridRetrievalService:
                     result[ordered[right].start_ms] = ordered[right]
         return list(result.values())
 
+    async def _use_cascade(self, media_id: uuid.UUID, segments: Sequence[VideoSegment]) -> bool:
+        if self.settings.retrieval_strategy == "full" or not self.model or not self.reranker:
+            return False
+        duration = await self.db.scalar(
+            select(MediaFile.duration_ms).where(MediaFile.id == media_id)
+        )
+        if not duration:
+            duration = max((s.end_ms for s in segments), default=0)
+        self.trace["duration_ms"] = duration
+        return 0 < duration < self.settings.retrieval_long_video_minutes * 60_000
+
     async def _queries(self, query: str) -> list[str]:
         limit = self.settings.retrieval_query_limit
+        if self._short_video and not needs_multi(query):
+            return query_variants(query, [], 1)
         # A service instance is scoped to one job or request, including repeat tool calls.
         if (
             self.model
             and limit > 1
             and not self._rewrite_attempted
-            and (len(query) >= 8 or "?" in query or "？" in query)
+            and (self._short_video or len(query) >= 8 or "?" in query or "？" in query)
         ):
             self._rewrite_attempted = True
             self.trace["model_calls"] += 1
@@ -503,6 +534,7 @@ class HybridRetrievalService:
                 async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
                     rewrites, cost = await self.model.rewrite_queries(query, limit - 1)
                 self.trace["estimated_tokens"] += cost
+                self.trace["rewrite_count"] += len(rewrites)
                 return query_variants(query, rewrites, limit)
             except Exception as exc:
                 self.trace["degraded"] = True
@@ -522,24 +554,49 @@ class HybridRetrievalService:
         if not self.model or self._rerank_attempted or len(scores) < 2:
             return
         self._rerank_attempted = True
-        self.trace["model_calls"] += 1
         head = list(scores)[: self.settings.retrieval_rerank_limit]
         excerpts = [_make_snippet(by_time[t], self._matches.get(t, query), 350) for t in head]
-        try:
-            async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
-                order, cost = await self.model.rerank_evidence(query, excerpts)
-            self.trace["estimated_tokens"] += cost
-            if any(type(i) is not int for i in order) or sorted(order) != list(range(len(head))):
-                raise ValueError("Expected a complete permutation")
-        except Exception as exc:
-            self.trace["degraded"] = True
-            logger.warning("Using local evidence order (%s)", type(exc).__name__)
-            return
+        order = list(range(len(head)))
+        if self._short_video and self.reranker:
+            self.trace["bge_calls"] += 1
+            try:
+                async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
+                    ranked, tokens, relevance = await self.reranker.rank_with_scores(
+                        query, excerpts
+                    )
+                _validate_order(ranked, len(head))
+                if len(relevance) != len(head) or not all(0 <= x <= 1 for x in relevance):
+                    raise ValueError("Invalid BGE scores")
+                self.trace["gate"] = gate(query, ranked[0], relevance[0], relevance[1])
+                self.trace["bge_tokens"] += tokens
+                self.trace["reranker"] = "bge"
+                order = ranked
+            except Exception as exc:
+                self.trace["gate"] = "bge_failed"
+                self.trace["degraded"] = True
+                logger.warning("Falling back to LLM reranking (%s)", type(exc).__name__)
+
+        if self.trace.get("gate") != "skip":
+            self.trace["model_calls"] += 1
+            self.trace["llm_rerank_calls"] += 1
+            try:
+                async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
+                    refined, cost = await self.model.rerank_evidence(
+                        query, [excerpts[i] for i in order]
+                    )
+                self.trace["estimated_tokens"] += cost
+                _validate_order(refined, len(head))
+                order = [order[i] for i in refined]
+                self.trace["reranker"] = "model"
+            except Exception as exc:
+                self.trace["degraded"] = True
+                logger.warning("Keeping %s order (%s)", self.trace["reranker"], type(exc).__name__)
+                if self.trace["reranker"] != "bge":
+                    return
         # Reassign the head's relevance range by rank, preserving its lead over the tail.
         floor = scores[head[-1]]
         for rank, i in enumerate(order):
             scores[head[i]] = 1.0 - (1.0 - floor) * rank / len(head)
-        self.trace["reranker"] = "model"
 
     async def _score_segments(
         self,
@@ -559,6 +616,10 @@ class HybridRetrievalService:
                 windows[start // CHUNK_WINDOW_MS * CHUNK_WINDOW_MS].append(start)
         summaries = {c.start_ms: f"{c.summary} {' '.join(c.keywords or [])}" for c in chunks}
         pool = CandidatePool(texts, summaries, windows, self.settings.retrieval_candidate_limit)
+        self._short_video = await self._use_cascade(media_id, segments)
+        self.trace["strategy"] = (
+            "cascade" if self._short_video else ("full" if self.model else "local")
+        )
         queries = await self._queries(query.strip())
         chunk_ids = [c.id for c in chunks if c.embedding is not None]
         vectors = await asyncio.gather(*(self._embed(q) for q in queries)) if chunk_ids else []
@@ -577,6 +638,8 @@ class HybridRetrievalService:
                     .limit(TOP_K_CHUNKS)
                 )
                 dense = [(t, 1.0 - dist) for t, dist in rows if dist is not None and dist < 1.0]
+                self.trace["dense_queries"] += 1
+                self.trace["dense_hits"] += len(dense)
             pool.add(variant, dense)
 
         scores = pool.ranked(query.strip())

@@ -1,8 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   Activity,
+  ChartColumn,
   Film,
   Loader2,
   LogIn,
@@ -451,24 +453,29 @@ export function Workbench() {
     <div className="min-h-screen bg-bg text-text">
       {/* Sticky Top Navbar */}
       <header className="sticky top-0 z-30 border-b border-border bg-bg/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-4 py-3.5 sm:gap-4 sm:px-6">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent text-on-accent shadow-sm">
               <ShieldCheck className="h-5 w-5" />
             </div>
             <div>
               <span className="text-base font-bold tracking-tight text-text">FrameProof</span>
-              <span className="ml-2 hidden rounded-md bg-surface-2 px-2 py-0.5 font-mono text-[11px] text-text-muted sm:inline">
+              <span className="ml-2 hidden rounded-md bg-surface-2 px-2 py-0.5 font-mono text-[11px] text-text-muted lg:inline">
                 Evidence-Grounded Video Agent
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <Link href="/benchmark" prefetch={false} aria-label="评测中心" title="Benchmark 评测中心"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-muted transition hover:border-accent/60 hover:text-accent">
+              <ChartColumn className="h-4 w-4 text-accent" />
+              <span className="hidden sm:inline">评测中心</span>
+            </Link>
             {runningTasksCount > 0 && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/40 bg-accent/15 px-3 py-1 font-mono text-xs font-medium text-accent">
+              <span title="后台任务" className="inline-flex items-center gap-1.5 rounded-full border border-accent/40 bg-accent/15 px-2 py-1 font-mono text-xs font-medium text-accent sm:px-3">
                 <Activity className="h-3.5 w-3.5 animate-pulse" />
-                后台任务 {runningTasksCount}
+                <span className="hidden sm:inline">后台任务</span>{runningTasksCount}
               </span>
             )}
 
@@ -490,7 +497,7 @@ export function Workbench() {
               <button
                 type="button"
                 onClick={() => setAuthOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-1.5 text-xs font-semibold text-on-accent transition hover:brightness-110"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-accent px-2 py-1.5 text-xs font-semibold text-on-accent transition hover:brightness-110 sm:px-4"
               >
                 <LogIn className="h-3.5 w-3.5" />
                 登录 / 注册

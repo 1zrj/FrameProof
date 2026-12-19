@@ -31,6 +31,7 @@ from frameproof_api.services.agent.followup_tools import (
     thumbnail,
 )
 from frameproof_api.services.agent.markdown_render import format_timestamp_ms
+from frameproof_api.services.reranking import request_ranking
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -241,6 +242,18 @@ class OpenAICompatibleLlmClient:
             retry_transport=False,
         )
         return response.queries[:count], tokens
+
+    async def rank_with_scores(
+        self, query: str, excerpts: Sequence[str]
+    ) -> tuple[list[int], int, list[float]]:
+        if self._client is not None:
+            return await request_ranking(
+                self._client, query, excerpts, self.settings.retrieval_bge_model
+            )
+        async with self._get_client(
+            timeout_override=self.settings.retrieval_model_timeout_seconds
+        ) as client:
+            return await request_ranking(client, query, excerpts, self.settings.retrieval_bge_model)
 
     async def rerank_evidence(
         self,

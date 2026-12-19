@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, PositiveFloat
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -60,6 +61,9 @@ class Settings(BaseSettings):
     index_timeout_seconds: PositiveFloat = 180
     index_enabled: bool = True
     retrieval_use_llm: bool = True
+    retrieval_strategy: Literal["adaptive", "full"] = "adaptive"
+    retrieval_long_video_minutes: PositiveFloat = 15
+    retrieval_bge_model: str = Field(default="BAAI/bge-reranker-v2-m3", min_length=1)
     retrieval_query_limit: int = Field(default=3, ge=1, le=5)
     retrieval_candidate_limit: int = Field(default=32, ge=20, le=80)
     retrieval_rerank_limit: int = Field(default=10, ge=2, le=16)

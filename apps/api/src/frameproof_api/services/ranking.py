@@ -77,6 +77,8 @@ class LexicalIndex:
 
 def diversify(scores: dict[int, float], texts: dict[int, str], *, weight: float) -> list[int]:
     """Greedy MMR on L1 token sets. Compare each candidate to each selection only once."""
+    if weight == 1:
+        return sorted(scores, key=lambda key: (-scores[key], key))
     terms = {key: set(tokens(texts[key])) for key in scores}
     penalty = dict.fromkeys(scores, 0.0)
     ordered = []

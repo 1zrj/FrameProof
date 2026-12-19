@@ -1,0 +1,336 @@
+.j-line,
+.j-actions,
+.j-local,
+.j-options label,
+.j-consent,
+.j-history h2,
+.j-detail h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.j-line,
+.j-actions,
+.j-detail h2 {
+  flex-wrap: wrap;
+}
+.j-line {
+  justify-content: space-between;
+}
+.j-history,
+.j-detail {
+  margin-top: 22px;
+}
+.j-history tbody tr,
+.j-detail tbody tr {
+  cursor: default;
+}
+.j-history tr.j-selected {
+  background: #202836;
+  box-shadow: inset 3px 0 var(--amber);
+}
+.j-history td:nth-child(2) {
+  white-space: normal;
+  max-width: 280px;
+}
+.j-history .j-actions {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  min-width: 125px;
+}
+.j-history td .j-actions button {
+  gap: 4px;
+}
+.j-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+}
+.j-state:before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.j-state.running,
+.j-state.queued {
+  color: var(--amber);
+}
+.j-state.completed,
+.j-local {
+  color: var(--mint);
+}
+.j-state.failed,
+.j-error {
+  color: var(--rose);
+}
+.j-error,
+.j-local {
+  font-size: 13px;
+  margin-top: 12px;
+}
+.j-empty {
+  color: var(--muted);
+  padding: 38px;
+  text-align: center;
+}
+.j-progress {
+  padding: 0 22px 16px;
+  font-size: 13px;
+}
+.j-progress b {
+  color: var(--amber);
+}
+.j-progress progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 7px;
+  border: none;
+  border-radius: 6px;
+  background: #303a49;
+  overflow: hidden;
+  margin: 9px 0 14px;
+}
+.j-progress progress::-webkit-progress-bar {
+  background: transparent;
+}
+.j-progress progress::-webkit-progress-value {
+  background: var(--amber);
+  transition: width 0.45s;
+}
+.j-progress progress::-moz-progress-bar {
+  background: var(--amber);
+}
+.j-progress small {
+  overflow-wrap: anywhere;
+  line-height: 1.85;
+}
+.j-detail .b-note {
+  padding: 12px 22px;
+  border-top: 1px solid var(--edge);
+}
+.j-detail .j-actions {
+  gap: 20px;
+}
+.j-modal {
+  width: min(680px, 95vw);
+  margin: auto;
+  max-height: 92dvh;
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid #364254;
+  color: var(--ink);
+  border-radius: 18px;
+  box-shadow: 0 20px 90px #0008;
+  color-scheme: dark;
+}
+.j-modal::backdrop {
+  background: #020813bb;
+  backdrop-filter: blur(4px);
+}
+.j-modal form {
+  padding: 22px 26px 0;
+}
+.j-modal form > .j-line:first-child {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--edge);
+}
+.j-modal h2 {
+  font-size: 20px;
+}
+.j-modal input {
+  accent-color: var(--amber);
+}
+.j-modal input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.j-fields,
+.j-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 16px 0;
+}
+.j-fields > *,
+.j-options label {
+  font-size: 13px;
+  font-weight: 500;
+  color: #dee6f2;
+  min-width: 0;
+}
+.j-fields .b-select,
+.j-fields input {
+  width: 100%;
+  margin-top: 6px;
+}
+.j-fields select,
+.j-fields input {
+  width: 100%;
+  background: #10161f;
+}
+.j-fields input {
+  display: block;
+  padding: 7px 12px;
+  border: 1px solid #334052;
+  border-radius: 9px;
+}
+.j-fields.triple {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 6px;
+}
+.j-options {
+  margin: 9px 0 0;
+}
+.j-options label {
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.j-options label:hover {
+  border-color: #627087;
+}
+.j-options small {
+  display: block;
+  margin-top: 1px;
+  font-weight: 400;
+}
+.j-options label.chosen {
+  background: #30271b;
+  border-color: #916829;
+  color: #ffd385;
+}
+.j-options svg {
+  margin-left: auto;
+  color: var(--muted);
+  flex: none;
+}
+.j-modal legend small {
+  margin-left: 8px;
+}
+.j-consent {
+  background: #33291c;
+  padding: 10px;
+  border-radius: 9px;
+  color: #ffc55d;
+  margin-top: 10px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.j-submit {
+  position: sticky;
+  bottom: 0;
+  padding: 15px 0 18px;
+  background: var(--surface);
+  border-top: 1px solid var(--edge);
+  margin-top: 15px;
+  color: var(--muted);
+  font-size: 13px;
+}
+@media (max-width: 720px) {
+  .j-modal form {
+    padding: 17px 16px 0;
+  }
+  .j-options,
+  .j-fields:not(.triple) {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .j-fields.triple {
+    gap: 6px;
+  }
+  .j-fields.triple label {
+    font-size: 11px;
+  }
+  .j-options label {
+    padding: 7px 9px;
+  }
+  .j-submit {
+    font-size: 11px;
+    gap: 4px;
+  }
+  .j-progress {
+    padding-inline: 15px;
+  }
+  .j-history .b-panel-title,
+  .j-detail .b-panel-title {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .j-history .b-tools {
+    max-width: 100%;
+  }
+  .j-history .b-select {
+    max-width: 61%;
+  }
+  .j-history thead {
+    display: none;
+  }
+  .j-history table,
+  .j-history tbody {
+    display: block;
+  }
+  .j-history tbody tr {
+    border-top: 1px solid var(--edge);
+    padding: 15px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    align-items: center;
+  }
+  .j-history.b-table tbody tr td {
+    width: auto;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+  }
+  .j-history td:first-child {
+    grid-area: 1 / 1 / 2 / 3;
+    margin-right: 58px;
+  }
+  .j-history td:nth-child(2) {
+    grid-area: 2 / 1 / 3 / 3;
+    margin-right: 45px;
+  }
+  .j-history td:first-child small {
+    display: none;
+  }
+  .j-history td:nth-child(4) {
+    grid-area: 1/2;
+    justify-self: end;
+  }
+  .j-history td:nth-child(3) {
+    grid-area: 2 / 2;
+    justify-self: end;
+  }
+  .j-history td:nth-child(2),
+  .j-history td:nth-child(5) {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .j-history td:nth-child(5) {
+    font-size: 11px;
+  }
+  .j-history .j-actions {
+    min-width: 0;
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  .j-detail table tr > :first-child {
+    position: sticky;
+    left: 0;
+    background: var(--surface);
+    padding-inline: 12px;
+  }
+  .j-detail .j-actions {
+    gap: 12px;
+  }
+}

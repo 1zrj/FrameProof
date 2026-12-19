@@ -137,6 +137,176 @@ class Advisor:
         return sorted(range(len(excerpts)), key=lambda i: "ablation" not in excerpts[i]), 25
 
 
+class CrossEncoder(Advisor):
+    def __init__(self, *, disagree=False, close=False, bad_llm=False):
+        self.disagree, self.close, self.bad_llm = disagree, close, bad_llm
+        self.bge_input = []
+        self.llm_input = []
+
+    async def rank_with_scores(self, query, excerpts):
+        self.bge_input = list(excerpts)
+        return ([1, 0] if self.disagree else [0, 1]), 60, [0.9, 0.89 if self.close else 0.1]
+
+    async def rerank_evidence(self, query, excerpts):
+        self.llm_input = list(excerpts)
+        return ([0, 0] if self.bad_llm else [1, 0]), 25
+
+
+@pytest.mark.parametrize(
+    "duration,threshold,strategy,route",
+    [
+        (None, 15, "adaptive", "cascade"),
+        (0, 15, "adaptive", "cascade"),
+        (899_999, 15, "adaptive", "cascade"),
+        (900_000, 15, "adaptive", "full"),
+        (900_001, 15, "adaptive", "full"),
+        (None, 2, "adaptive", "full"),
+        (120_000, 15, "full", "full"),
+    ],
+)
+async def test_duration_routes_and_rollback(duration, threshold, strategy, route):
+    async with get_session_factory()() as db:
+        media, _ = await seed(db, ["baseline intro", "baseline methods"])
+        media.duration_ms = duration
+        await db.commit()
+        model = CrossEncoder()
+        service = HybridRetrievalService(
+            db,
+            model=model,
+            embedder=NoVectors(),
+            settings=Settings(retrieval_strategy=strategy, retrieval_long_video_minutes=threshold),
+        )
+        assert len(await service.search_evidence(media.id, "baseline methods")) == 2
+        t = service.trace
+        assert t["strategy"] == route
+        if route == "cascade":
+            assert t["bge_calls"] == t["query_count"] == 1
+            assert t["model_calls"] == 0 and not model.llm_input
+            assert t["gate"] == "skip" and t["reranker"] == "bge" and t["bge_tokens"] == 60
+        else:
+            assert not model.bge_input and t["bge_calls"] == 0
+            assert t["query_count"] == 3 and t["model_calls"] == 2 and t["reranker"] == "model"
+
+
+@pytest.mark.parametrize("bad_llm", [False, True])
+async def test_disagreement_maps_indices_and_keeps_bge_if_llm_invalid(bad_llm):
+    async with get_session_factory()() as db:
+        media, _ = await seed(db, ["baseline intro", "baseline methods"])
+        model = CrossEncoder(disagree=True, bad_llm=bad_llm)
+        service = HybridRetrievalService(db, model=model, embedder=NoVectors())
+        hits = await service.search_evidence(media.id, "baseline methods")
+        assert model.llm_input == model.bge_input[::-1]
+        assert hits[0].snippet == model.bge_input[int(bad_llm)]
+        assert service.trace["gate"] == "disagree"
+        assert service.trace["reranker"] == ("bge" if bad_llm else "model")
+        assert service.trace["model_calls"] == 1
+        assert service.trace["estimated_tokens"] == 25
+
+
+@pytest.mark.parametrize("query", ["Compare the two methods", "比较两种方法", "为什么？怎么做？"])
+async def test_complex_short_video_analysis_and_shared_tool_budget(query):
+    async with get_session_factory()() as db:
+        media, segments = await seed(db, ["baseline intro", "ablation results"])
+        service = HybridRetrievalService(db, model=CrossEncoder(), embedder=NoVectors())
+        assert await service.select_segments_for_goal(media.id, segments, query, max_chars=175)
+        assert service.trace["strategy"] == "cascade" and service.trace["gate"] == "complex"
+        assert service.trace["query_count"] == 3
+        await service.search_evidence(media.id, "baseline methods")
+        assert service.trace["model_calls"] == 2
+        assert service.trace["bge_calls"] == service.trace["llm_rerank_calls"] == 1
+
+
+async def test_close_scores_and_llm_timeout_keep_bge():
+    class Slow(CrossEncoder):
+        async def rerank_evidence(self, query, excerpts):
+            await asyncio.sleep(1)
+
+    async with get_session_factory()() as db:
+        media, _ = await seed(db, ["baseline intro", "baseline methods"])
+        service = HybridRetrievalService(
+            db,
+            model=Slow(close=True),
+            embedder=NoVectors(),
+            settings=Settings(retrieval_model_timeout_seconds=0.05),
+        )
+        assert await service.search_evidence(media.id, "baseline methods")
+        assert service.trace["gate"] == "close" and service.trace["reranker"] == "bge"
+        assert service.trace["degraded"]
+
+
+async def test_failed_bge_uses_original_fusion_order_for_llm():
+    class Broken(CrossEncoder):
+        async def rank_with_scores(self, query, excerpts):
+            self.bge_input = list(excerpts)
+            return [1, 1], 1, [0.7, 0.5]
+
+    async with get_session_factory()() as db:
+        media, _ = await seed(db, ["baseline intro", "baseline methods"])
+        model = Broken()
+        service = HybridRetrievalService(db, model=model, embedder=NoVectors())
+        assert len(await service.search_evidence(media.id, "baseline methods")) == 2
+        assert model.llm_input == model.bge_input
+        assert service.trace["gate"] == "bge_failed" and service.trace["reranker"] == "model"
+        assert service.trace["degraded"]
+
+
+async def test_short_video_single_candidate_and_opt_out_avoid_bge():
+    async with get_session_factory()() as db:
+        media, _ = await seed(db, ["baseline intro", "baseline methods"])
+        for enabled, question in [(True, "intro"), (False, "baseline")]:
+            model = CrossEncoder()
+            service = HybridRetrievalService(
+                db,
+                model=model,
+                reranker=model,
+                embedder=NoVectors(),
+                settings=Settings(retrieval_use_llm=enabled),
+            )
+            assert await service.search_evidence(media.id, question)
+            assert not model.bge_input and not model.llm_input
+            assert service.trace["bge_calls"] == service.trace["model_calls"] == 0
+
+
+async def test_default_client_uses_configured_reranker_and_handles_unsorted_scores():
+    requests = []
+
+    def respond(req):
+        requests.append((req.url.path, json.loads(req.content)))
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"index": 1, "relevance_score": 0.01},
+                    {"index": 0, "relevance_score": 0.8},
+                ],
+                "meta": {"billed_units": {"input_tokens": 32}},
+            },
+        )
+
+    settings = Settings(retrieval_bge_model="custom-reranker")
+    async with (
+        get_session_factory()() as db,
+        AsyncOpenAI(
+            api_key="mock",
+            base_url="https://example.invalid/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        ) as client,
+    ):
+        media, _ = await seed(db, ["baseline intro", "baseline methods"])
+        service = HybridRetrievalService(
+            db,
+            model=OpenAICompatibleLlmClient(settings, client=client),
+            embedder=NoVectors(),
+            settings=settings,
+        )
+        hits = await service.search_evidence(media.id, "baseline methods")
+        assert len(requests) == 1
+        path, body = requests[0]
+        assert path == "/v1/rerank" and body["model"] == "custom-reranker"
+        assert body["top_n"] == 2 and body["documents"][0] == hits[0].snippet
+        assert service.trace["reranker"] == "bge" and service.trace["bge_tokens"] == 32
+
+
 async def test_expanded_hits_are_raw_scoped_and_reranked_with_query_centered_snippets():
     async with get_session_factory()() as db:
         media, _ = await seed(
