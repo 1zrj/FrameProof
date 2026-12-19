@@ -49,6 +49,7 @@ import {
   type TaskEventPayload,
 } from "@/lib/types";
 import { SafeMarkdown } from "./SafeMarkdown";
+import { FollowUpTrace, QualityPanel } from "./QualityPanel";
 
 export interface ActiveTaskState {
   jobId?: string;
@@ -90,14 +91,6 @@ interface AgentDrawerProps {
   onResetTaskView: (mediaId: string) => void;
 }
 
-const STAGE_LABELS: Record<string, string> = {
-  VIDEO_INDEX: "分层索引",
-  VIDEO_CONTEXT: "多模态解析",
-  RETRIEVAL: "混合检索",
-  PLANNER: "规划",
-  EXECUTOR: "推理",
-  CRITIC: "核验",
-};
 
 function formatMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -604,6 +597,7 @@ export function AgentDrawer({
                       返回当前任务
                     </button>
                   </div>
+                  <QualityPanel evaluation={archive?.evaluation_json} trace={archive?.trace_json} seek={seekVideo} />
                   <ChapterNavigation index={archive?.trace_json?.video_index} onSeek={seekVideo} />
                   {archiveError ? <p role="alert">无法加载报告，请重新选择。</p>
                     : archive?.result_json?.markdown
@@ -662,7 +656,7 @@ export function AgentDrawer({
               {/* Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-bg px-3.5 py-2.5">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  {activeTask.evaluation?.passed ? (
+                  {activeTask.evaluation && (activeTask.evaluation.passed ? (
                     <span className="inline-flex items-center gap-1 rounded-full bg-success/15 px-2.5 py-1 font-medium text-success">
                       <CheckCircle2 className="h-3.5 w-3.5" />
                       证据核验通过
@@ -670,31 +664,10 @@ export function AgentDrawer({
                   ) : (
                     <span className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-2.5 py-1 font-medium text-warning">
                       <ShieldAlert className="h-3.5 w-3.5" />
-                      含待核验引文
+                      证据核验未通过
                     </span>
-                  )}
+                  ))}
 
-                  {activeTask.evaluation && (
-                    <span className="rounded-full bg-surface-2 px-2.5 py-1 font-mono text-text-muted">
-                      引文匹配 {Math.round(activeTask.evaluation.citation_match_rate * 100)}%
-                    </span>
-                  )}
-
-                  {activeTask.trace?.rounds && (
-                    <span className="rounded-full bg-surface-2 px-2.5 py-1 font-mono text-text-muted">
-                      {activeTask.trace.rounds} 轮校验
-                    </span>
-                  )}
-
-                  {activeTask.trace?.stage_duration_ms &&
-                    Object.entries(activeTask.trace.stage_duration_ms).map(([k, ms]) => (
-                      <span
-                        key={k}
-                        className="rounded-full bg-surface-2 px-2.5 py-1 font-mono text-text-muted"
-                      >
-                        {STAGE_LABELS[k] || k} {(ms / 1000).toFixed(1)}s
-                      </span>
-                    ))}
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -753,6 +726,7 @@ export function AgentDrawer({
                 </div>
               </div>
 
+              <QualityPanel evaluation={activeTask.evaluation} trace={activeTask.trace} seek={seekVideo} demo={demoMode} />
               <ChapterNavigation index={activeTask.trace?.video_index} onSeek={seekVideo} />
               {/* Collapsible Planner Inspector & Interactive Plan Editor */}
               {activeTask.plan?.tasks?.length ? (
@@ -967,6 +941,7 @@ export function AgentDrawer({
                       >
                         <p className="text-xs font-semibold text-accent">Q: {msg.question}</p>
                         <SafeMarkdown markdown={msg.answer} onSeek={seekVideo} />
+                        <FollowUpTrace trace={msg.trace_json} seek={seekVideo} />
                         {msg.citations_json.length > 0 && (
                           <div className="flex flex-wrap gap-1.5" aria-label="回答引用的证据">
                             {followUpSources(msg.citations_json).map(({ ms, label, snippet }) => (

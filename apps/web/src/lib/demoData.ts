@@ -1,5 +1,6 @@
 import type {
   AgentPlan,
+  AnalysisTrace,
   EvidenceDetailOut,
   EvidenceHitOut,
   FollowUpMessageOut,
@@ -124,6 +125,10 @@ export const DEMO_EVIDENCE_DETAILS: Record<number, EvidenceDetailOut> = {
 export const DEMO_FOLLOWUPS: FollowUpMessageOut[] = [
   {
     id: "demo-fu-1",
+    trace_json: { elapsed_ms: 1480, vision_calls: 0, query_count: 1, calls: [
+      { name: "searchEvidence", status: "ok", timestamps: [360000] },
+      { name: "searchVisualEvidence", status: "ok", timestamps: [360000] },
+    ] },
     question: "HNSW 建索引的 SQL 语句是在第几分钟出现的？",
     answer:
       "出现在 [06:18] 的画面 PPT 中，完整语法为：\n\n```sql\nCREATE INDEX USING hnsw (embedding vector_cosine_ops);\n```",
@@ -131,3 +136,39 @@ export const DEMO_FOLLOWUPS: FollowUpMessageOut[] = [
     created_at: new Date().toISOString(),
   },
 ];
+
+
+const demoSegments = [
+  { start_ms: 0, end_ms: 60000, snippet: "二叉树三种深度优先遍历与 HNSW 向量索引" },
+  { start_ms: 60000, end_ms: 120000, snippet: "前序遍历遵循根节点、左子树、右子树的访问顺序" },
+  { start_ms: 360000, end_ms: 420000, snippet: "CREATE INDEX USING hnsw (embedding vector_cosine_ops)" },
+];
+
+export const DEMO_TRACE: AnalysisTrace = {
+  model: "demo-deepseek-v3.2", rounds: 2, elapsed_ms: 8200, estimated_tokens: 6240, json_retries: 0,
+  planner_source: "model",
+  stage_duration_ms: { VIDEO_CONTEXT: 4200, RETRIEVAL: 320, PLANNER: 650, EXECUTOR: 2100, CRITIC: 480, REFRESH: 240 },
+  retrieval: { query_count: 3, candidate_count: 3, route_count: 5, model_calls: 2, reranker: "model", degraded: false },
+  quality: {
+    claim_support_rate: 1, task_completion_rate: 0.6667, time_coverage_rate: 0.3711,
+    covered_ms: 180000, duration_ms: 485000,
+    tasks: DEMO_PLAN.tasks.map((title, i) => ({
+      title, status: i === 2 ? "partial" : "completed", claim_indexes: i === 2 ? [] : [i],
+      reason: ["已说明访问顺序和序列化用途。", "已给出建索引的语句和用途。", "已列出易错点，自测题数量不足。"][i],
+    })),
+    claims: [
+      { claim: "前序遍历先访问根节点，再依次遍历左右子树。", status: "DIRECT", reason: "与语音和幻灯片内容一致。", evidence_indexes: [1], invalid_references: 0 },
+      { claim: "使用 HNSW 索引进行余弦检索。", status: "DIRECT", reason: "与画面中的 SQL 语句一致。", evidence_indexes: [2], invalid_references: 0 },
+    ],
+    evidence: demoSegments.map((s, i) => ({
+      timestamp_ms: [15000, 72000, 378000][i], source: ["ASR", "ASR+OCR", "OCR"][i],
+      quote: s.snippet, matched: true,
+    })),
+  },
+  round_details: [false, true].map(refreshed => ({
+    refreshed, resumed: false, critic_available: true, verified: refreshed, passed: false,
+    invalid_citations: refreshed ? 0 : 1, conflicts: 0, missing_requirements: ["补齐 3 道自测题"],
+    feedback: refreshed ? "引文已匹配，仍需补充自测题。" : "重新检索 HNSW 语句。",
+    segment_count: refreshed ? 3 : 2, segments: refreshed ? demoSegments : demoSegments.slice(0, 2),
+  })),
+};

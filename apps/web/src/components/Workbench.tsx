@@ -26,6 +26,7 @@ import {
   DEMO_MARKDOWN,
   DEMO_MEDIA,
   DEMO_PLAN,
+  DEMO_TRACE,
   DEMO_USER,
 } from "@/lib/demoData";
 import { taskSnapshot } from "@/lib/recovery";
@@ -148,11 +149,7 @@ export function Workbench() {
         plan: DEMO_PLAN,
         resultMarkdown: DEMO_MARKDOWN,
         evaluation: DEMO_EVALUATION,
-        trace: {
-          model: "demo-deepseek-v3.2",
-          rounds: 2,
-          stage_duration_ms: { VIDEO_CONTEXT: 4200, RETRIEVAL: 320, PLANNER: 650, EXECUTOR: 2100, CRITIC: 480 },
-        },
+        trace: DEMO_TRACE,
         errorMessage: null,
         startedAt: Date.now(),
       },
@@ -395,7 +392,7 @@ export function Workbench() {
             plan: DEMO_PLAN,
             resultMarkdown: DEMO_MARKDOWN,
             evaluation: DEMO_EVALUATION,
-            trace: { model: "demo-deepseek-v3.2", rounds: 2 },
+            trace: DEMO_TRACE,
             errorMessage: null,
             startedAt: Date.now(),
           },

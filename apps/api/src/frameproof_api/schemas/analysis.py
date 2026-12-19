@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
 AnalysisMode = Literal["GENERAL", "LEARNING", "REVIEW", "CREATION"]
 EvidenceSource = Literal["ASR", "OCR", "ASR+OCR"]
@@ -113,12 +113,32 @@ class AgentPlan(BaseModel):
     rationale: str = Field(default="", max_length=400)
 
 
+class TaskReview(BaseModel):
+    task_index: StrictInt
+    status: Literal["completed", "partial", "missing"]
+    reason: str = Field(default="", max_length=300)
+    claim_indexes: list[StrictInt] = Field(default_factory=list)
+
+
 class CriticFeedback(BaseModel):
     passed: bool
     feedback: str = Field(default="", max_length=1000)
     missing_requirements: list[str] = Field(default_factory=list)
     unsupported_claims: list[str] = Field(default_factory=list)
     required_timestamps: list[int] = Field(default_factory=list)
+    task_reviews: list[TaskReview] = Field(default_factory=list)
+
+    @field_validator("task_reviews", mode="before")
+    @classmethod
+    def _optional_reviews(cls, value: Any) -> list[TaskReview]:
+        # A malformed optional review must not invalidate the main critique.
+        reviews = []
+        for item in value if isinstance(value, list) else []:
+            try:
+                reviews.append(TaskReview.model_validate(item))
+            except ValidationError:
+                continue
+        return reviews
 
 
 class ClaimAssessment(BaseModel):
@@ -233,6 +253,7 @@ class FollowUpMessageOut(BaseModel):
     question: str
     answer: str
     citations_json: list[dict[str, Any]]
+    trace_json: dict[str, Any] | None = None
     created_at: datetime
 
 

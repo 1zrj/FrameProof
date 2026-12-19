@@ -55,9 +55,7 @@ class VideoChunk(Base):
     keywords: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
-    embedding_model: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default=text("''")
-    )
+    embedding_model: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     embedding: Mapped[list[float] | None] = mapped_column(Vector(1024), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -105,6 +103,7 @@ class FollowUpMessage(Base):
     goal_digest: Mapped[str] = mapped_column(Text, nullable=False)
     question: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
+    trace_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     citations_json: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )

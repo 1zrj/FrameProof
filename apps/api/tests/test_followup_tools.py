@@ -201,6 +201,11 @@ async def test_resolve_then_retrieve_and_keep_only_current_valid_citations():
             user_id=media.user_id, media_id=media.id, goal="总结", mode="GENERAL"
         )
         assert len(history) == 2 and history[-1].citations_json == turn.citations_json
+        trace = history[-1].trace_json
+        assert [c["name"] for c in trace["calls"]] == ["searchEvidence", "verifyClaim"]
+        assert trace["calls"][-1]["timestamps"] == [60000]
+        assert trace["vision_calls"] == 0 and trace["elapsed_ms"] >= 0
+        assert "Beta" not in json.dumps(trace)
 
 
 async def test_tool_budget_matches_every_sent_call_and_synthesizes_final_answer():
@@ -230,6 +235,14 @@ async def test_tool_budget_matches_every_sent_call_and_synthesizes_final_answer(
         assert [c["id"] for c in sent] == [m["tool_call_id"] for m in replies]
         assert "error" in replies[1]["content"] and "error" in replies[2]["content"]
         assert len(turn.citations_json) == 2
+        assert [c["status"] for c in turn.trace_json["calls"]] == [
+            "ok",
+            "error",
+            "error",
+            "ok",
+            "cached",
+            "cached",
+        ]
 
 
 async def test_no_evidence_does_not_publish_invented_timestamps():
@@ -269,6 +282,7 @@ async def test_only_requested_saved_frame_is_sent_with_opt_in(tmp_path):
         assert "base64" not in str(requests[2]) and "evidence-frames" not in str(requests[2])
         assert turn.citations_json[0]["source"] == "FRAME"
         assert turn.citations_json[0]["start_ms"] == 65000
+        assert turn.trace_json["vision_calls"] == 1
 
 
 async def test_failed_resolution_still_searches_and_specific_ocr_supersedes_initial_hit():
@@ -341,3 +355,14 @@ async def test_missing_frame_falls_back_to_segment_ocr_without_vision_request(tm
             storage_dir=str(tmp_path),
         )
         assert len(requests) == 2 and turn.citations_json[0]["source"] == "OCR"
+        assert turn.trace_json["vision_calls"] == 0
+
+
+async def test_claim_fallback_reuses_search_without_inventing_a_second_tool_call():
+    async with get_session_factory()() as db:
+        tools = toolbox(db, await seed(db))
+        await tools.invoke("searchEvidence", '{"query":"Beta 98%"}')
+        count = tools.retrieval.trace["query_count"]
+        await tools.invoke("verifyClaim", '{"claim":"Beta 98%"}')
+        assert tools.retrieval.trace["query_count"] == count
+        assert [c["name"] for c in tools.calls] == ["searchEvidence", "verifyClaim"]

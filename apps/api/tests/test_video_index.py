@@ -325,7 +325,12 @@ async def test_worker_exposes_navigation_only_to_planner_and_verifies_against_l1
 
         async def critique_analysis(self, **kwargs):
             contexts["critic"] = kwargs["context_text"]
-            return CriticFeedback(passed=True), 10
+            return CriticFeedback.model_validate(
+                {
+                    "passed": True,
+                    "task_reviews": [{"task_index": 0, "status": "partial", "claim_indexes": [0]}],
+                }
+            ), 10
 
     async with get_session_factory()() as db:
         media, _ = await seed(db, 40, size=400)
@@ -350,6 +355,13 @@ async def test_worker_exposes_navigation_only_to_planner_and_verifies_against_l1
             assert "全局索引" not in contexts[role] and "局部信息" not in contexts[role]
         assert job.status == "completed_with_warnings"
         assert job.evaluation_json["invalid_evidence_indexes"] == [0]
+        from frameproof_api.services.events import build_task_event
+
+        quality = build_task_event(job).trace["quality"]
+        assert quality["task_completion_rate"] == 0
+        assert quality["tasks"][0]["status"] == "partial"
+        assert quality["tasks"][0]["claim_indexes"] == [0]
+        assert not quality["evidence"][0]["matched"]
         trace = job.trace_json["video_index"]
         assert job.trace_json["retrieval"]["query_count"] >= 1
         assert trace["level"] == "L3" and trace["model_calls"] == len(agent.calls)

@@ -33,6 +33,7 @@ from frameproof_api.services.agent import (
     OpenAICompatibleLlmClient,
     render_analysis_markdown,
 )
+from frameproof_api.services.agent.diagnostics import quality_diagnostics
 from frameproof_api.services.events import publish_job_event
 from frameproof_api.services.media import MediaService
 from frameproof_api.services.media_tools import MediaToolsService
@@ -640,6 +641,17 @@ class AnalysisWorker:
                 stage_durations.update(outcome.stage_duration_ms)
                 job.trace_json = {
                     "model": outcome.model,
+                    "quality": quality_diagnostics(
+                        outcome.plan,
+                        outcome.result,
+                        outcome.verification,
+                        outcome.critique,
+                        all_segments,
+                        media.duration_ms,
+                    ),
+                    "round_details": outcome.round_details,
+                    "planner_source": outcome.planner_source,
+                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
                     "rounds": outcome.rounds_executed,
                     "estimated_tokens": (
                         outcome.estimated_tokens

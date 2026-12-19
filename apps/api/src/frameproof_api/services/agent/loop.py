@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from frameproof_api.config import Settings, get_settings
 from frameproof_api.models.media import VideoSegment
@@ -15,6 +16,7 @@ from frameproof_api.schemas.analysis import (
     CriticFeedback,
     VerificationReport,
 )
+from frameproof_api.services.agent.diagnostics import round_diagnostics
 from frameproof_api.services.agent.llm import LlmClient, format_segments_for_prompt
 from frameproof_api.services.agent.verifier import EvidenceVerifier
 
@@ -38,6 +40,8 @@ class AgentLoopOutcome:
     estimated_tokens: int
     json_retries: int
     stage_duration_ms: dict[str, int]
+    round_details: list[dict[str, Any]]
+    planner_source: str
 
 
 def _missing_mode_sections(mode: AnalysisMode, result: AnalysisResultPayload) -> list[str]:
@@ -91,6 +95,7 @@ def _merge_hard_verification_into_critique(
         missing_requirements=missing_req,
         unsupported_claims=unsupported,
         required_timestamps=req_ts,
+        task_reviews=llm_critique.task_reviews,
     )
 
 
@@ -134,6 +139,7 @@ class AgentLoopRunner:
         context_text = format_segments_for_prompt(active_segments)
 
         # 1. Planner (reuse existing / user-revised plan if provided)
+        planner_source = "reused" if existing_plan else "model"
         if existing_plan is not None:
             plan = existing_plan
         else:
@@ -147,6 +153,7 @@ class AgentLoopRunner:
                 total_tokens += plan_tokens
             except Exception as exc:
                 logger.warning("Planner failed, falling back to single-task plan: %s", exc)
+                planner_source = "fallback"
                 plan = AgentPlan(tasks=[goal], rationale="回退为直接执行用户目标")
             stage_durations["PLANNER"] = int((time.perf_counter() - t_plan) * 1000)
 
@@ -159,6 +166,8 @@ class AgentLoopRunner:
         last_critique: CriticFeedback | None = None
         last_verification: VerificationReport | None = None
         rounds_executed = 0
+        round_details = []
+        refreshed = False
 
         for round_idx in range(1, max_rounds + 1):
             rounds_executed = round_idx
@@ -194,6 +203,7 @@ class AgentLoopRunner:
                 await on_stage("CRITIC_STARTED", None)
             t_critic = time.perf_counter()
             verification = self.verifier.verify(result, all_segments)
+            critic_available = True
             try:
                 llm_critique, c_tokens = await self.llm_client.critique_analysis(
                     goal=goal,
@@ -205,6 +215,7 @@ class AgentLoopRunner:
                 total_tokens += c_tokens
             except Exception as exc:
                 logger.warning("LLM Critic failed, relying on deterministic verifier: %s", exc)
+                critic_available = False
                 llm_critique = CriticFeedback(passed=verification.passed, feedback="")
 
             critique = _merge_hard_verification_into_critique(
@@ -220,6 +231,17 @@ class AgentLoopRunner:
             last_result = result
             last_critique = critique
             last_verification = verification
+            round_details.append(
+                round_diagnostics(
+                    active_segments,
+                    verification,
+                    critique,
+                    refreshed=refreshed,
+                    resumed=round_idx == 1 and existing_draft is not None,
+                    critic_available=critic_available,
+                )
+            )
+            refreshed = False
 
             if critique.passed:
                 if on_stage:
@@ -242,12 +264,17 @@ class AgentLoopRunner:
 
             # Targeted Round-2 Re-Retrieval around required_timestamps & missing requirements
             if on_refine and (critique.required_timestamps or critique.missing_requirements):
+                t_refresh = time.perf_counter()
                 active_segments = await on_refine(
                     active_segments,
                     critique.required_timestamps,
                     critique.missing_requirements,
                 )
                 context_text = format_segments_for_prompt(active_segments)
+                refreshed = True
+                stage_durations["REFRESH"] = stage_durations.get("REFRESH", 0) + int(
+                    (time.perf_counter() - t_refresh) * 1000
+                )
                 if on_stage:
                     await on_stage("EVIDENCE_REFRESHED", None)
 
@@ -267,4 +294,6 @@ class AgentLoopRunner:
             estimated_tokens=total_tokens,
             json_retries=total_json_retries,
             stage_duration_ms=stage_durations,
+            round_details=round_details,
+            planner_source=planner_source,
         )

@@ -82,7 +82,53 @@ export interface VerificationReport {
   invalid_evidence_indexes: number[];
 }
 
+export interface QualityReport {
+  claim_support_rate: number | null;
+  task_completion_rate: number | null;
+  time_coverage_rate: number | null;
+  covered_ms: number;
+  duration_ms: number | null;
+  tasks: Array<{
+    title: string;
+    status: "completed" | "partial" | "missing" | "unknown";
+    reason: string;
+    claim_indexes: number[];
+  }>;
+  claims: Array<{
+    claim: string;
+    status: "DIRECT" | "CONTRADICTED" | "UNVERIFIED" | "MISSING";
+    reason: string;
+    evidence_indexes: number[];
+    invalid_references: number;
+  }>;
+  evidence: Array<{ timestamp_ms: number; source: string; quote: string; matched: boolean }>;
+}
+
 export interface AnalysisTrace {
+  quality?: QualityReport;
+  elapsed_ms?: number;
+  planner_source?: "model" | "reused" | "fallback";
+  retrieval?: {
+    query_count: number;
+    candidate_count: number;
+    route_count: number;
+    model_calls: number;
+    reranker: "none" | "model" | "local";
+    degraded: boolean;
+  };
+  round_details?: Array<{
+    refreshed: boolean;
+    resumed: boolean;
+    critic_available: boolean;
+    verified: boolean;
+    passed: boolean;
+    invalid_citations: number;
+    conflicts: number;
+    missing_requirements: string[];
+    feedback: string;
+    segment_count: number;
+    segments: Array<{ start_ms: number; end_ms: number; snippet: string }>;
+  }>;
   video_index?: {
     level: "L1" | "L2" | "L3";
     window_count: number;
@@ -161,6 +207,12 @@ export interface EvidenceDetailOut {
 }
 
 export interface FollowUpMessageOut {
+  trace_json?: {
+    elapsed_ms: number;
+    vision_calls: number;
+    query_count: number;
+    calls: Array<{ name: string; status: string; timestamps: number[] }>;
+  } | null;
   id: string;
   question: string;
   answer: string;

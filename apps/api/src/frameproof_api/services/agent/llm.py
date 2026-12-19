@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Protocol
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
@@ -408,9 +409,13 @@ class OpenAICompatibleLlmClient:
         prompt = (
             f"Audit the draft analysis for mode {mode}. Check goal coverage, missing requirements, "
             "unsupported claims, and any timestamps (in ms) that need deeper evidence lookup.\n"
+            "Review every plan task for completion (completed, partial, missing). Use zero-based "
+            "task_index and zero-based indexes of related draft conclusions, [] if none apply. "
+            "Give a brief reason in the user's language.\n"
             "Return ONLY JSON:\n"
             '{"passed": true|false, "feedback": "...", "missing_requirements": [], '
-            '"unsupported_claims": [], "required_timestamps": []}\n\n'
+            '"unsupported_claims": [], "required_timestamps": [], "task_reviews": '
+            '[{"task_index":0,"status":"completed","reason":"...","claim_indexes":[0]}]}\n\n'
             f"<USER_GOAL>\n{goal}\n</USER_GOAL>\n\n"
             f"<PLAN>\n{plan.model_dump_json() if plan else '{}'}\n</PLAN>\n\n"
             f"<DRAFT>\n{result.model_dump_json()}\n</DRAFT>\n\n"
@@ -439,7 +444,7 @@ class OpenAICompatibleLlmClient:
         tools = search_fn
         client = self._get_client()
         if self.settings.followup_vision_model:
-            tools.read_frame = self._describe_frame
+            tools.read_frame = partial(self._describe_frame, tools)
         history_text = "\n".join(f"Q: {q[:400]}\nA: {a[:600]}" for q, a in history[-10:])[-4000:]
         standalone = question
         remaining = 6
@@ -558,11 +563,12 @@ If evidence is missing, say so. Never invent a citation."""
         except (ValueError, RuntimeError, TimeoutError):
             return question
 
-    async def _describe_frame(self, key: str) -> str | None:
+    async def _describe_frame(self, tools: FollowUpTools, key: str) -> str | None:
         try:
             async with asyncio.timeout(self.settings.retrieval_model_timeout_seconds):
                 jpg = await asyncio.to_thread(thumbnail, self.settings.resolved_storage_dir, key)
                 url = "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii")
+                tools.vision_calls += 1
                 result = await self._get_client().chat.completions.create(
                     model=self.settings.followup_vision_model,
                     temperature=0.0,

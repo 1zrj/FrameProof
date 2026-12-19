@@ -24,6 +24,7 @@ Upload a video or paste a link, choose an analysis mode (General, Learning, Revi
 - [x] **Step 8.1** Adaptive video indexing with versioned five-minute summaries, recursive outlines and chapter navigation
 - [x] **Step 8.2** Multi-query evidence search with BM25, pgvector, reciprocal rank fusion, reranking and diversity selection
 - [x] **Step 8.7** Multi-turn questions with reference resolution, seven video tools and clickable evidence sources
+- [x] **Step 8.8** Quality diagnostics for current and archived reports, per-round evidence and follow-up tool activity
 
 ## Adaptive video index
 
@@ -85,6 +86,21 @@ Step 8.7 works directly on Step 8.2 and uses the existing schema. In the report 
 The agent has three tool rounds and six tool calls per turn, including the initial history-based lookup. The server checks cited times against evidence returned in that turn. A final response without any valid citation falls back to a request for more detail. Click an evidence source under an answer to jump to its timestamp. Timestamp validation does not establish that every statement follows from its cited source.
 
 `FOLLOWUP_VISION_MODEL` defaults to empty. To enable image inspection, set it to a vision-capable chat model available at the configured `LLM_BASE_URL` and restart the API. Only an `inspectFrame` call can send images, up to two distinct resized JPEGs per turn, using `LLM_API_KEY`. This may incur extra charges. Image descriptions are labeled separately from OCR. Missing frames and unavailable image models fall back to segment OCR when available. The agent never uploads the entire video for a question.
+
+## Quality diagnostics
+
+Run `uv run alembic upgrade head` from `apps/api` before starting the updated API and worker. Migration `0007_followup_trace` adds a nullable JSONB column to follow-up history. Existing rows are preserved. New analyses write diagnostics to the existing job trace, available through status, SSE and history. Open `/?demo` for a sample with a partially completed task.
+
+| Metric | Calculation |
+| --- | --- |
+| Citation match | Share of quotes matching the source and timestamp under the existing verifier's normalization and number checks. |
+| Claim support | Share of conclusions classified as `DIRECT` by the rule-based verifier. A valid citation can still contradict the conclusion. This is a heuristic check. |
+| Task completion | Share of plan tasks assessed as completed by the final critic. A missing or duplicate assessment leaves the aggregate unavailable. The existing critic request collects these assessments without a separate model call. |
+| Timeline coverage | Union of the original segments containing matched citations, clipped to video duration, divided by that duration. A focused question can have low coverage. Unknown duration leaves the rate unavailable. |
+
+The panel shows the final claims, citation matches, invalid references, task reviews and links to evidence. Tasks share a single executor. Retrieval, model calls and timings are reported at run or round level. Each round shows up to 24 selected segment previews and its verification outcome. Elapsed time starts with video context preparation and excludes queue time. Token counts are estimates for this attempt. Older reports display only recorded values.
+
+Each follow-up has its own trace with tool names, outcomes, referenced times, query count, vision calls and elapsed time. The trace omits tool arguments, images and model prompts. Follow-up activity never changes the report's costs or quality metrics.
 
 ## Recovery and retention
 

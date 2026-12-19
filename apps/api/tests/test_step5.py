@@ -298,6 +298,15 @@ async def test_two_round_agent_loop_self_heals_on_round_two(
     body = st.json()
     assert body["status"] == "completed"
     assert body["trace_json"]["rounds"] == 2
+    trace = body["trace_json"]
+    assert trace["elapsed_ms"] >= 0
+    assert trace["quality"]["claim_support_rate"] == 1
+    assert trace["quality"]["task_completion_rate"] is None
+    assert [r["verified"] for r in trace["round_details"]] == [False, True]
+    assert trace["round_details"][1]["refreshed"] is True
+    assert 360000 in [s["start_ms"] for s in trace["round_details"][1]["segments"]]
+    assert trace["round_details"][0]["invalid_citations"] == 1
+    assert trace["round_details"][1]["invalid_citations"] == 0
     assert body["plan_json"]["tasks"] == ["提炼 HNSW 索引要点", "绑定原始时间戳"]
     assert "[06:05]" in body["result_json"]["markdown"]
 

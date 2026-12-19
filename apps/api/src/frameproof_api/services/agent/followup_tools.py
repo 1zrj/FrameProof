@@ -112,22 +112,47 @@ class FollowUpTools:
         self.citations: dict[int, dict[str, Any]] = {}
         self.cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._segments: list[VideoSegment] | None = None
+        self.calls: list[dict[str, Any]] = []
+        self.vision_calls = 0
 
     async def __call__(self, query: str) -> list[EvidenceHitOut]:
         """Keep the original search callback interface for existing clients."""
         return await self.retrieval.search_evidence(self.media_id, query, limit=5)
 
     async def invoke(self, name: str, arguments: str) -> dict[str, Any]:
+        # Only store known names, outcomes and server-provided times. No model arguments.
+        call: dict[str, Any] = {
+            "name": name if name in TOOLS else "unknown",
+            "status": "error",
+            "timestamps": [],
+        }
+        self.calls.append(call)
         if name not in TOOLS:
             return {"error": "Unknown tool"}
         try:
             args = TOOLS[name][0].model_validate_json(arguments)
         except ValidationError:
             return {"error": "Invalid arguments. Check required fields and millisecond timestamps."}
+        result, cached = await self._cached_dispatch(name, args)
+        if "error" not in result:
+            items = [result, *result.get("hits", [])]
+            items.extend(result.get(k, {}) for k in ("first", "second", "frame", "ocr"))
+            call["timestamps"] = list(
+                dict.fromkeys(item["start_ms"] for item in items if "start_ms" in item)
+            )
+            call["status"] = "cached" if cached else "ok"
+            if result.get("hits") == []:
+                call["status"] = "empty"
+            elif result.get("status") in ("verbatim", "insufficient"):
+                call["status"] = result["status"]
+        return result
+
+    async def _cached_dispatch(self, name: str, args: Arguments) -> tuple[dict[str, Any], bool]:
         key = (name, args.model_dump_json())
-        if key not in self.cache:
+        cached = key in self.cache
+        if not cached:
             self.cache[key] = await self._dispatch(name, args)
-        return self.cache[key]
+        return self.cache[key], cached
 
     async def _all(self) -> list[VideoSegment]:
         if self._segments is None:
@@ -200,9 +225,7 @@ class FollowUpTools:
                     break
             if hits:
                 return {"status": "verbatim", "hits": hits}
-            related = await self.invoke(
-                "searchEvidence", Search(query=args.claim).model_dump_json()
-            )
+            related, _ = await self._cached_dispatch("searchEvidence", Search(query=args.claim))
             return {"status": "insufficient", "hits": related["hits"]}
         if isinstance(args, Pair):
             a, b = await self._at(args.first_ms), await self._at(args.second_ms)

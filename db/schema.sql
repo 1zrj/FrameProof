@@ -194,6 +194,7 @@ CREATE TABLE follow_up_messages (
   question text NOT NULL,
   answer text NOT NULL,
   citations_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+  trace_json jsonb,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 

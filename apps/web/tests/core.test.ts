@@ -108,3 +108,24 @@ test("follow-up evidence links accept legacy citations and deduplicate valid tim
     [0, "语音", ""], [65_000, "画面解读", "蓝色背景"], [72_000, "画面文字", "Beta"],
   ]);
 });
+
+
+test("quality metrics separate support from binding, preserve zero and leave missing data blank", async () => {
+  const { qualityMetrics, percent, claimCounts } = await import("../src/lib/quality.ts");
+  const old = {
+    passed: false, citation_match_rate: 0, claim_binding_rate: 1, timestamp_coverage_rate: 1,
+    contradicted_claims: 1, unverified_claims: 0, missing_claims: 0, invalid_evidence_indexes: [0],
+  };
+  assert.deepEqual(qualityMetrics(old, undefined).map((m) => percent(m.value)), ["0%", "—", "—", "—"]);
+  assert.equal(percent(Number.NaN), "—");
+  const quality = {
+    claim_support_rate: 0.5, task_completion_rate: null, time_coverage_rate: 0.375,
+    covered_ms: 30000, duration_ms: 80000, tasks: [], evidence: [],
+    claims: [
+      { claim: "first", status: "DIRECT" as const, reason: "", evidence_indexes: [0], invalid_references: 0 },
+      { claim: "second", status: "CONTRADICTED" as const, reason: "", evidence_indexes: [0], invalid_references: 0 },
+    ],
+  };
+  assert.deepEqual(qualityMetrics(old, { quality }).map((m) => percent(m.value)), ["0%", "50%", "—", "37.5%"]);
+  assert.deepEqual(claimCounts(quality.claims), { DIRECT: 1, UNVERIFIED: 0, CONTRADICTED: 1, MISSING: 0 });
+});

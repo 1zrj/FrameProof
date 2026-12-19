@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import uuid
 
 from sqlalchemy import select
@@ -110,6 +111,7 @@ class FollowUpService:
             chapters=trace.get("video_index", {}).get("chapters", []),
         )
 
+        started = time.perf_counter()
         answer, citations = await self.llm_client.follow_up_with_tools(
             goal=goal.strip(),
             mode=mode,
@@ -126,6 +128,12 @@ class FollowUpService:
             question=question.strip(),
             answer=answer,
             citations_json=citations,
+            trace_json={
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                "calls": tools.calls,
+                "vision_calls": tools.vision_calls,
+                "query_count": retrieval.trace["query_count"],
+            },
         )
         self.db.add(row)
         await self.db.commit()
