@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "next dev --port 3000",
     "build": "next build",
+    "build:chrome": "node extension/build.mjs",
     "start": "next start --port 3000",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/**/*.test.ts"
@@ -18,9 +19,12 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.1.0",
+    "@types/chrome": "^0.3.10",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.28.2",
+    "postcss": "^8.5.35",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.8.0"
   }

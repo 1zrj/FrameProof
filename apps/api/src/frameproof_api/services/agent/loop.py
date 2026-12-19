@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -16,6 +17,7 @@ from frameproof_api.schemas.analysis import (
     CriticFeedback,
     VerificationReport,
 )
+from frameproof_api.services.agent.citations import evidence_context
 from frameproof_api.services.agent.diagnostics import round_diagnostics
 from frameproof_api.services.agent.llm import LlmClient, format_segments_for_prompt
 from frameproof_api.services.agent.verifier import EvidenceVerifier
@@ -168,9 +170,15 @@ class AgentLoopRunner:
         rounds_executed = 0
         round_details = []
         refreshed = False
+        repair = getattr(self.llm_client, "repair_citations", None)
+        repair_indexes: list[int] = []
 
         for round_idx in range(1, max_rounds + 1):
-            rounds_executed = round_idx
+            round_started = time.perf_counter()
+            if round_idx > 1 and round_started - loop_started >= max_duration:
+                round_details[-1]["retry_outcome"] = "budget_exhausted"
+                break
+            verification = None
 
             # Executor (resume from existing_draft on round 1 if checkpointed)
             if round_idx == 1 and existing_draft is not None:
@@ -178,31 +186,50 @@ class AgentLoopRunner:
             else:
                 if on_stage:
                     await on_stage("EXECUTOR_STARTED", None)
-                llm_res = await self.llm_client.generate_analysis(
-                    goal=goal,
-                    mode=mode,
-                    context_text=context_text,
-                    plan=plan,
-                    previous_critique=previous_critique,
-                )
+                catalog = evidence_context(active_segments)
+                if repair_indexes and last_result is not None:
+                    try:
+                        remaining = max_duration - (time.perf_counter() - loop_started)
+                        async with asyncio.timeout(remaining):
+                            llm_res = await repair(last_result, repair_indexes, catalog)
+                    except Exception as exc:
+                        logger.warning("Citation repair failed (%s)", type(exc).__name__)
+                        round_details[-1]["retry_outcome"] = "repair_failed"
+                        break
+                else:
+                    llm_res = await self.llm_client.generate_analysis(
+                        goal=goal,
+                        mode=mode,
+                        context_text=catalog,
+                        plan=plan,
+                        previous_critique=previous_critique,
+                    )
                 result = llm_res.payload
                 model_name = llm_res.model
                 total_tokens += llm_res.estimated_tokens
                 total_json_retries += llm_res.json_retries
-                stage_durations["EXECUTOR"] = (
-                    stage_durations.get("EXECUTOR", 0) + llm_res.duration_ms
-                )
+                stage = "CITATION_REPAIR" if repair_indexes else "EXECUTOR"
+                stage_durations[stage] = stage_durations.get(stage, 0) + llm_res.duration_ms
+                if repair_indexes:
+                    verification = self.verifier.verify(result, all_segments)
+                    if verification.invalid_evidence_indexes or not all(
+                        verification.assessments[i].status == "DIRECT" for i in repair_indexes
+                    ):
+                        round_details[-1]["retry_outcome"] = "repair_rejected"
+                        break
                 if on_stage:
                     await on_stage(
                         "EXECUTOR_COMPLETED",
                         {"draft": result.model_dump(mode="json")},
                     )
 
+            rounds_executed = round_idx
             # Critic + Deterministic Hard Evidence Verification
             if on_stage:
                 await on_stage("CRITIC_STARTED", None)
             t_critic = time.perf_counter()
-            verification = self.verifier.verify(result, all_segments)
+            if verification is None:
+                verification = self.verifier.verify(result, all_segments)
             critic_available = True
             try:
                 llm_critique, c_tokens = await self.llm_client.critique_analysis(
@@ -241,6 +268,7 @@ class AgentLoopRunner:
                     critic_available=critic_available,
                 )
             )
+            round_details[-1]["execution"] = "citation_repair" if repair_indexes else "report"
             refreshed = False
 
             if critique.passed:
@@ -254,7 +282,33 @@ class AgentLoopRunner:
             # Stop early if round limit, wall-clock budget, or token budget reached
             elapsed = time.perf_counter() - loop_started
             if round_idx >= max_rounds or elapsed >= max_duration or total_tokens >= max_tokens:
+                round_details[-1]["retry_outcome"] = "budget_exhausted"
                 break
+
+            # For isolated grounding failures only replace the problematic bindings.
+            # Never try to cure contradictions or missing content by swapping citations.
+            repair_indexes = []
+            if (
+                repair and not critique.missing_requirements
+                and not verification.contradicted_claims
+            ):
+                repair_indexes = [
+                    a.claim_index for a in verification.assessments
+                    if a.status in ("UNVERIFIED", "MISSING")
+                ]
+            if not repair_indexes:
+                if verification.passed and not (
+                    critique.missing_requirements or critique.unsupported_claims
+                    or critique.required_timestamps
+                ):
+                    round_details[-1]["retry_outcome"] = "no_actionable_feedback"
+                    break
+                # Avoid starting another complete draft and audit when even the last
+                # round's duration would exceed the remaining time budget.
+                if time.perf_counter() - round_started > max_duration - elapsed:
+                    round_details[-1]["retry_outcome"] = "insufficient_time"
+                    break
+            round_details[-1]["retry_outcome"] = "repair" if repair_indexes else "regenerate"
 
             if on_stage:
                 await on_stage(

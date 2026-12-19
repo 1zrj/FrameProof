@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 from frameproof_api.config import Settings
@@ -64,6 +65,38 @@ async def transcribe_chunk(
     except OSError:
         logger.warning("Could not save ASR checkpoint for %s", media_id, exc_info=True)
     return text
+
+
+async def transcribe_chunks(
+    client: AsrClient,
+    chunks: Sequence[AudioChunk],
+    media_id: uuid.UUID,
+    storage: StorageBackend,
+    settings: Settings,
+) -> list[str]:
+    """Bound per-video fanout and preserve positions, including silent chunks."""
+    pending = iter(enumerate(chunks))
+    results = [""] * len(chunks)
+    failures: list[Exception] = []
+
+    async def worker() -> None:
+        while not failures:
+            entry = next(pending, None)
+            if entry is None:
+                return
+            index, chunk = entry
+            try:
+                results[index] = await transcribe_chunk(client, chunk, media_id, storage, settings)
+            except Exception as exc:
+                # Drain in-flight cache writes before the temporary audio directory closes.
+                failures.append(exc)
+
+    async with asyncio.TaskGroup() as group:
+        for _ in range(min(len(chunks), settings.asr_concurrency)):
+            group.create_task(worker())
+    if failures:
+        raise failures[0]
+    return results
 
 
 def clear_asr_cache(root: Path, *, media_id: uuid.UUID | None = None, ttl: float) -> int:

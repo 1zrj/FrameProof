@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "FrameProof",
+  "version": "0.1.0",
+  "minimum_chrome_version": "116",
+  "description": "在侧边栏分析公开视频、追问细节，点击时间戳定位原视频。",
+  "permissions": ["activeTab", "sidePanel", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "action": { "default_title": "打开 FrameProof 视频助手" },
+  "background": { "service_worker": "worker.js" },
+  "side_panel": { "default_path": "panel.html" }
+}

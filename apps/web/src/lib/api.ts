@@ -17,6 +17,9 @@ import type {
 
 const TOKEN_KEY = "frameproof:authToken";
 const USER_KEY = "frameproof:user";
+// Defined only by extension/build.mjs. The website uses Next.js's same-origin /api rewrite.
+declare const FRAMEPROOF_EXTENSION_API: string;
+const API_ORIGIN = typeof FRAMEPROOF_EXTENSION_API === "undefined" ? "" : FRAMEPROOF_EXTENSION_API;
 export const AUTH_EXPIRED_EVENT = "frameproof:auth-expired";
 
 export class ApiError extends Error {
@@ -79,7 +82,7 @@ async function requestJson<T>(
 
   let res: Response;
   try {
-    res = await fetch(path, { ...rest, headers, signal });
+    res = await fetch(API_ORIGIN + path, { ...rest, headers, signal });
   } catch (err) {
     clearTimeout(timer);
     if (err instanceof DOMException && err.name === "AbortError") {

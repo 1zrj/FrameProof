@@ -58,7 +58,8 @@ def render_analysis_markdown(
             if 0 <= idx < len(result.evidence):
                 ts = format_timestamp_ms(result.evidence[idx].timestamp_ms)
                 tags.append(f"[{ts}]")
-        suffix = f" {' '.join(tags)}" if tags else ""
+        # Separate excerpts in one segment share a single playback target.
+        suffix = f" {' '.join(dict.fromkeys(tags))}" if tags else ""
         lines.append(f"- {item.claim}{suffix}")
     lines.append("")
 

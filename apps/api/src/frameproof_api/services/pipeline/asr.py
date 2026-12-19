@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Protocol
 
 import httpx
 
 from frameproof_api.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class AsrClient(Protocol):
@@ -47,17 +50,19 @@ class OpenAICompatibleAsrClient:
         ) as client:
             for attempt in range(1, self.max_attempts + 1):
                 try:
-                    resp = await client.post(
-                        self.settings.asr_base_url,
-                        headers=headers,
-                        data={"model": self.settings.asr_model},
-                        files={"file": (audio_path.name, audio_bytes, "audio/mpeg")},
-                    )
+                    # Limit each attempt including time spent streaming the response.
+                    async with asyncio.timeout(self.settings.asr_chunk_timeout_seconds):
+                        resp = await client.post(
+                            self.settings.asr_base_url,
+                            headers=headers,
+                            data={"model": self.settings.asr_model},
+                            files={"file": (audio_path.name, audio_bytes, "audio/mpeg")},
+                        )
                     if resp.status_code == 200:
                         payload = resp.json()
                         return str(payload.get("text", "")).strip()
 
-                    if resp.status_code == 429 or resp.status_code >= 500:
+                    if resp.status_code in (408, 429) or resp.status_code >= 500:
                         last_error = RuntimeError(
                             f"Transient ASR HTTP {resp.status_code}: {resp.text[:200]}"
                         )
@@ -67,10 +72,14 @@ class OpenAICompatibleAsrClient:
                         )
                 except AsrPermanentError:
                     raise
-                except httpx.HTTPError as exc:
+                except (TimeoutError, httpx.HTTPError) as exc:
                     last_error = exc
 
                 if attempt < self.max_attempts:
+                    logger.warning(
+                        "ASR %s attempt %d failed (%s), retrying",
+                        audio_path.name, attempt, type(last_error).__name__,
+                    )
                     await asyncio.sleep(self.base_backoff_seconds * (2 ** (attempt - 1)))
 
         raise RuntimeError(

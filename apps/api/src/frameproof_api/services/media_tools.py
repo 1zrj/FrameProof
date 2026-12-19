@@ -18,7 +18,7 @@ from frameproof_api.models.media import MediaFile, VideoSegment
 from frameproof_api.services.events import publish_job_event
 from frameproof_api.services.media import MediaService
 from frameproof_api.services.pipeline.asr import AsrClient, OpenAICompatibleAsrClient
-from frameproof_api.services.pipeline.asr_cache import transcribe_chunk
+from frameproof_api.services.pipeline.asr_cache import transcribe_chunks
 from frameproof_api.services.pipeline.ffmpeg import split_audio_chunks
 from frameproof_api.services.storage import StorageBackend, get_storage
 
@@ -148,15 +148,10 @@ class MediaToolsService:
                     duration_ms=media.duration_ms,
                     ffmpeg_bin=self.settings.ffmpeg_bin,
                 )
-                parts: list[str] = []
-                for ch in chunks:
-                    text = (
-                        await transcribe_chunk(
-                            self.asr_client, ch, media.id, self.storage, self.settings
-                        )
-                    ).strip()
-                    if text:
-                        parts.append(text)
+                texts = await transcribe_chunks(
+                    self.asr_client, chunks, media.id, self.storage, self.settings
+                )
+                parts = [text.strip() for text in texts if text.strip()]
                 if not parts:
                     raise RuntimeError("No speech detected in video.")
                 full_text = "\n\n".join(parts)

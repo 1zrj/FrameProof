@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from frameproof_api.config import Settings, get_settings
 from frameproof_api.models.media import MediaFile, VideoSegment
 from frameproof_api.services.pipeline.asr import AsrClient, OpenAICompatibleAsrClient
-from frameproof_api.services.pipeline.asr_cache import transcribe_chunk
+from frameproof_api.services.pipeline.asr_cache import transcribe_chunks
 from frameproof_api.services.pipeline.dhash import compute_dhash, is_near_duplicate
 from frameproof_api.services.pipeline.ffmpeg import (
     extract_keyframes,
@@ -185,16 +185,13 @@ class VideoContextBuilder:
             duration_ms=duration_ms,
             ffmpeg_bin=self.settings.ffmpeg_bin,
         )
-        parts: list[TranscriptPart] = []
-        for chunk in chunks:
-            text = await transcribe_chunk(
-                self.asr_client, chunk, media_id, self.storage, self.settings
-            )
-            if text.strip():
-                parts.append(
-                    TranscriptPart(start_ms=chunk.start_ms, end_ms=chunk.end_ms, text=text)
-                )
-        return parts
+        texts = await transcribe_chunks(
+            self.asr_client, chunks, media_id, self.storage, self.settings
+        )
+        return [
+            TranscriptPart(start_ms=chunk.start_ms, end_ms=chunk.end_ms, text=text)
+            for chunk, text in zip(chunks, texts, strict=True) if text.strip()
+        ]
 
     async def _run_visual_branch(
         self,

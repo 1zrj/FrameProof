@@ -99,6 +99,14 @@ The agent has three tool rounds and six tool calls per turn, including the initi
 
 `FOLLOWUP_VISION_MODEL` defaults to empty. To enable image inspection, set it to a vision-capable chat model available at the configured `LLM_BASE_URL` and restart the API. Only an `inspectFrame` call can send images, up to two distinct resized JPEGs per turn, using `LLM_API_KEY`. This may incur extra charges. Image descriptions are labeled separately from OCR. Missing frames and unavailable image models fall back to segment OCR when available. The agent never uploads the entire video for a question.
 
+## Report citations and retries
+
+The executor selects IDs from the current round's original ASR and OCR excerpts. The server copies the exact text, source and segment start time from those IDs, then runs the existing verifier against the full video segments. IDs are local to one prompt. Unknown IDs fail validation. Saved reports and the Chrome extension keep the existing evidence array and zero-based references.
+
+An exact match confirms that an excerpt exists at the selected segment. Check claim support and the critic's assessment separately. A timestamp identifies a segment start, usually at one-minute granularity.
+
+For missing or weak evidence alone, the agent can request replacement IDs just for the affected claims. It keeps the original draft if that request fails or the new bindings fail verification. Contradictions or missing requirements can trigger another full round when time and token budgets permit. A failed review with no actionable issue leaves a warning. Inspect `trace_json.round_details` for `execution` and `retry_outcome`. Previously cached reports remain accessible. Start a new goal or revise the plan to generate a fresh report.
+
 ## Quality diagnostics
 
 Run `uv run alembic upgrade head` from `apps/api` before starting the updated API and worker. Migration `0007_followup_trace` adds a nullable JSONB column to follow-up history. Existing rows are preserved. New analyses write diagnostics to the existing job trace, available through status, SSE and history. Open `/?demo` for a sample with a partially completed task.
@@ -124,6 +132,8 @@ Step 7 uses the existing Step 6 schema. Restart the API and web app to load the 
 | `WORKER_REAPER_INTERVAL_SECONDS` | 60 | Check for expired leases at startup and on this interval. Requeue with existing checkpoints or move exhausted jobs to the failed-job ledger. |
 | `UPLOAD_GC_INTERVAL_SECONDS` | 300 | Remove expired unfinished uploads and sweep abandoned local chunk, `.part` and `.merge` files older than 24 hours. Also clear expired ASR checkpoints. |
 | `ASR_CACHE_TTL_SECONDS` | 7200 | Reuse local per-video ASR chunks across analysis and standalone transcription. The key includes the endpoint, model, start time and audio digest. |
+| `ASR_CONCURRENCY` | 4 | Concurrent transcription requests per video, from 1 to 12. Use 1 for sequential requests. Additional workers multiply provider load. |
+| `ASR_CHUNK_TIMEOUT_SECONDS` | 60 | Wall time per attempt for each audio chunk. The existing `ASR_TIMEOUT_SECONDS` also applies to HTTP operations. Timeouts and transient errors retry only the affected chunk, up to three attempts in total. |
 
 ASR checkpoints contain plain text under `STORAGE_DIR/asr-cache`. Deleting a video also clears its checkpoints. A retry can repeat an external request if the process exits before saving the response.
 
@@ -152,4 +162,16 @@ npm run dev
 
 - Web Workbench: `http://localhost:3000`
 - Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`
+
+## Chrome 侧边栏扩展
+
+在 Chrome 116 及以上版本中，可以边看视频边使用 FrameProof。扩展直接连接本机 FastAPI（`http://127.0.0.1:8000`）。按上面的 Quickstart 启动 PostgreSQL、API 和 Worker 并配置模型。只有使用“网页工作台”链接才需要启动 Next.js。
+
+1. 在 `apps/web` 下运行 `npm ci` 和 `npm run build:chrome`。已经有构建产物时可跳过。
+2. 打开 `chrome://extensions/`，开启“开发者模式”，点击“加载已解压的扩展程序”，选择 `apps/web/dist/chrome`。更新代码后重新构建，并在扩展管理页点击重新加载。
+3. 在 YouTube 或 B 站视频页点击工具栏中的 FrameProof 图标。首次在侧边栏单独登录，使用已有账号即可。检查自动填入的链接，或粘贴允许下载的公开链接。B 站链接会保留分 P 参数。
+4. 点击“导入视频”，入库后选择模式、填写目标，点击“开始分析”。可以关闭侧边栏，重新打开时会恢复该账号最近选中的任务。“换视频”会清除当前任务的快捷入口，已提交的后台任务仍会运行。
+5. 在报告下方继续提问。点击时间戳时，请让原视频标签页处于前台。切换页面后如无法读取或定位，请在目标标签页再次点击工具栏图标。跳转适用于顶层页面中已加载的 HTML5 视频，跨域内嵌播放器可能无法定位。
+
+扩展源码位于 [apps/web/extension](./apps/web/extension)。扩展使用 `activeTab` 临时读取当前标签页，点时间戳时通过 `scripting` 检查页面并设置播放位置。它不会向后端发送视频站点的登录 Cookie。导入使用服务端 yt-dlp，受平台访问限制和网络环境影响。扩展在自己的本地存储中保留登录会话和任务 ID。视频处理、模型调用和相关费用与网页端相同。
 

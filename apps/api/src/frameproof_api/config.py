@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     asr_api_key: str = ""
     asr_model: str = "TeleAI/TeleSpeechASR"
     asr_timeout_seconds: int = 180
+    asr_concurrency: int = Field(default=4, ge=1, le=12)
+    asr_chunk_timeout_seconds: PositiveFloat = 60
     asr_cache_ttl_seconds: PositiveFloat = 7200
 
     # OpenAI-compatible LLM & Agent (Step 3 & Step 5)

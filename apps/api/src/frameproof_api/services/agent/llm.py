@@ -24,6 +24,12 @@ from frameproof_api.schemas.analysis import (
     RouteModeResponse,
 )
 from frameproof_api.schemas.video_index import Summary
+from frameproof_api.services.agent.citations import (
+    CitationSelection,
+    CitedReport,
+    bind_claims,
+    read_catalog,
+)
 from frameproof_api.services.agent.followup_tools import (
     TOOL_DEFINITIONS,
     FollowUpTools,
@@ -50,22 +56,17 @@ _EXECUTOR_CONTRACT = """OUTPUT CONTRACT:
     "title": "short descriptive title",
     "summary": "1-3 sentence executive summary",
     "conclusions": [
-      {"claim": "concise conclusion grounded in evidence", "evidence_indexes": [0]}
-    ],
-    "evidence": [
-      {
-        "timestamp_ms": 60000,
-        "source": "ASR" | "OCR" | "ASR+OCR",
-        "quote": "verbatim quote from that segment"
-      }
+      {"claim": "one concise fact in the user's language", "evidence_ids": ["E1"]}
     ],
     "suggestions": ["plain string actionable next step"],
     "sections": {"section_key": ["plain string bullet 1", "plain string bullet 2"]}
   }
 - Every item in suggestions[] and sections.<key>[] MUST be a plain string (not a JSON object).
-- Every evidence.timestamp_ms MUST fall inside the [start_ms, end_ms) window of the cited segment.
-- Every evidence.quote MUST be a verbatim excerpt from that segment's ASR or OCR text.
-- Every conclusion MUST reference at least one valid 0-based index in evidence[].
+- VIDEO_CONTEXT maps each ID to [segment start in ms, ASR or OCR, verbatim excerpt].
+- Select 1-8 listed IDs per claim. Cite every part of a claim. Keep separate facts separate.
+- Use exact terms and preserve negations. Do not infer factual details from transcription errors.
+- Do not write quotes, timestamps, evidence_indexes or an evidence array. The server adds them.
+- Keep the report concise. Avoid repeating conclusions in optional sections.
 """
 
 _MODE_HINTS: dict[AnalysisMode, str] = {
@@ -389,7 +390,7 @@ class OpenAICompatibleLlmClient:
                 f"Missing: {previous_critique.missing_requirements}\n"
                 f"Unsupported: {previous_critique.unsupported_claims}\n"
                 f"Required Timestamps (ms): {previous_critique.required_timestamps}\n"
-                "Fix every issue above using ONLY verbatim quotes from <VIDEO_CONTEXT>.\n"
+                "Fix these issues using ONLY the current VIDEO_CONTEXT evidence IDs.\n"
                 "</CRITIQUE>"
             )
         blocks.append(f"<VIDEO_CONTEXT>\n{context_text}\n</VIDEO_CONTEXT>")
@@ -399,7 +400,8 @@ class OpenAICompatibleLlmClient:
                 {"role": "system", "content": f"{SYSTEM_POLICY}\n{_EXECUTOR_CONTRACT}"},
                 {"role": "user", "content": "\n\n".join(blocks)},
             ],
-            AnalysisResultPayload,
+            CitedReport,
+            validation_context=read_catalog(context_text),
         )
         duration_ms = int((time.perf_counter() - started) * 1000)
         return LlmCallResult(
@@ -408,6 +410,47 @@ class OpenAICompatibleLlmClient:
             duration_ms=duration_ms,
             estimated_tokens=total_tokens,
             json_retries=json_retries,
+        )
+
+    async def repair_citations(
+        self, result: AnalysisResultPayload, indexes: list[int], context_text: str,
+    ) -> LlmCallResult:
+        """Request only replacement IDs. Keep successful bindings and all prose intact."""
+        class Repairs(BaseModel):
+            replacements: list[CitationSelection] = Field(
+                min_length=len(indexes), max_length=len(indexes)
+            )
+
+        started = time.perf_counter()
+        catalog = read_catalog(context_text)
+        claims = [result.conclusions[i].claim for i in indexes]
+        prompt = (
+            "Select direct supporting evidence for each claim in order. VIDEO_CONTEXT maps "
+            "IDs to [start_ms, source, excerpt]. Never guess. Return ONLY JSON, one entry per "
+            'claim: {"replacements":[{"evidence_ids":["E1"]}]}.\n'
+            f"<DRAFT>{claims!r}</DRAFT>\n<VIDEO_CONTEXT>{context_text}</VIDEO_CONTEXT>"
+        )
+        patch, tokens, retries = await self._structured_chat(
+            [{"role": "system", "content": SYSTEM_POLICY}, {"role": "user", "content": prompt}],
+            Repairs, validation_context=catalog, max_parse_retries=0, retry_transport=False,
+        )
+        replacements = dict(zip(indexes, patch.replacements, strict=True))
+        bound = []
+        for i, c in enumerate(result.conclusions):
+            if i in replacements:
+                items = [catalog[key] for key in replacements[i].evidence_ids]
+            else:
+                items = [
+                    result.evidence[j] for j in c.evidence_indexes if 0 <= j < len(result.evidence)
+                ]
+            bound.append((c.claim, items))
+        conclusions, evidence = bind_claims(bound)
+        return LlmCallResult(
+            payload=result.model_copy(update={"conclusions": conclusions, "evidence": evidence}),
+            model=self.settings.llm_model,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            estimated_tokens=tokens,
+            json_retries=retries,
         )
 
     async def critique_analysis(
@@ -424,7 +467,8 @@ class OpenAICompatibleLlmClient:
             "unsupported claims, and any timestamps (in ms) that need deeper evidence lookup.\n"
             "Review every plan task for completion (completed, partial, missing). Use zero-based "
             "task_index and zero-based indexes of related draft conclusions, [] if none apply. "
-            "Give a brief reason in the user's language.\n"
+            "Check support against the draft's zero-based evidence array. Timestamps locate "
+            "segment starts. Give short reasons in the user's language. Do not repeat quotes.\n"
             "Return ONLY JSON:\n"
             '{"passed": true|false, "feedback": "...", "missing_requirements": [], '
             '"unsupported_claims": [], "required_timestamps": [], "task_reviews": '
@@ -609,6 +653,7 @@ If evidence is missing, say so. Never invent a citation."""
         timeout_override: float | None = None,
         max_parse_retries: int = 1,
         retry_transport: bool = True,
+        validation_context: object = None,
     ) -> tuple[T, int, int]:
         working = list(messages)
         total_tokens = 0
@@ -622,7 +667,7 @@ If evidence is missing, say so. Never invent a citation."""
             total_tokens += tokens
             candidate = _extract_json_text(raw_text)
             try:
-                parsed = schema.model_validate_json(candidate)
+                parsed = schema.model_validate_json(candidate, context=validation_context)
                 return parsed, total_tokens, json_retries
             except ValidationError as exc:
                 if parse_attempt >= max_parse_retries:

@@ -317,7 +317,7 @@ async def test_asr_retry_reuses_only_successful_chunks_across_services(
 
         async def transcribe(self, audio_path):
             self.calls.append(audio_path.stem)
-            if self.calls == ["0", "1"]:
+            if audio_path.stem == "1" and self.calls.count("1") == 1:
                 raise RuntimeError("interrupted")
             return f"part {audio_path.stem}"
 
@@ -344,10 +344,11 @@ async def test_asr_retry_reuses_only_successful_chunks_across_services(
             await builder.build(media)
         tools = MediaToolsService(db, asr_client=speech)
         assert await tools.execute_transcription(media) == "part 0\n\npart 1"
-        assert speech.calls == ["0", "1", "1"]
+        assert sorted(speech.calls[:2]) == ["0", "1"]
+        assert speech.calls[2:] == ["1"]
         changed = MediaToolsService(db, asr_client=speech, settings=Settings(asr_model="other"))
         await changed.execute_transcription(media)
-        assert speech.calls == ["0", "1", "1", "0", "1"]
+        assert sorted(speech.calls[3:]) == ["0", "1"]
         cache = storage.root / "asr-cache" / str(media.id)
         for path in cache.iterdir():
             os.utime(path, (100, 100))
